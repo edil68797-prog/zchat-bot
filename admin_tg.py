@@ -20,7 +20,7 @@ store.init_db()
 # состояния диалога
 (PW, MENU, PROD_LIST, PROD_FIELD, ADD_CODE, ADD_NAME, ADD_PLATFORM, ADD_DESC,
  ADD_PRICES, EDIT_FIELD, EDIT_PRICES, ORDERS, ORDER_VIEW, SETTINGS,
- SETTING_INPUT, CHANGE_PASS) = range(16)
+ SETTING_INPUT, CHANGE_PASS, FILE_INPUT, BANNER_INPUT) = range(18)
 
 SESSION_TTL = 3600          # час после ввода пароля
 LOCK_TTL = 300              # блокировка после 3 неверных попыток
@@ -67,7 +67,8 @@ def menu_kb():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📦 Товары", callback_data="adm_products"),
          InlineKeyboardButton("🧾 Заказы", callback_data="adm_orders")],
-        [InlineKeyboardButton("⚙️ Настройки магазина", callback_data="adm_settings")],
+        [InlineKeyboardButton("⚙️ Настройки магазина", callback_data="adm_settings"),
+         InlineKeyboardButton("🖼 Баннеры", callback_data="adm_banners")],
         [InlineKeyboardButton("📊 Статистика", callback_data="adm_stats"),
          InlineKeyboardButton("🔐 Пароль", callback_data="adm_changepass")],
         [InlineKeyboardButton("🔒 Выйти из админки", callback_data="adm_logout")],
@@ -97,7 +98,7 @@ def products_text():
 
 def product_kb(p):
     code = p["code"]
-    return InlineKeyboardMarkup([
+    rows = [
         [InlineKeyboardButton("✏️ Название", callback_data=f"aprod_edit|{code}|name"),
          InlineKeyboardButton("✏️ Описание", callback_data=f"aprod_edit|{code}|desc")],
         [InlineKeyboardButton("💰 Цены", callback_data=f"aprod_edit|{code}|prices")],
@@ -108,18 +109,27 @@ def product_kb(p):
         [InlineKeyboardButton("🚫 Скрыть" if p["active"] else "✅ Показать", callback_data=f"aprod_toggle|{p['code']}"),
          InlineKeyboardButton("🗑 Удалить", callback_data=f"aprod_delete|{code}")],
         [InlineKeyboardButton("↩ К списку товаров", callback_data="aprod_list")],
-    ])
+    ]
+    if p.get("file_id"):
+        rows.append([InlineKeyboardButton(f"📎 Файл: {(p.get('file_name') or 'прикреплён')[:24]}", callback_data=f"aprod_file|{code}"),
+                     InlineKeyboardButton("❌ Убрать файл", callback_data=f"aprod_file_del|{code}")])
+    else:
+        rows.append([InlineKeyboardButton("📎 Прикрепить файл софта", callback_data=f"aprod_file|{code}")])
+    return InlineKeyboardMarkup(rows)
 
 def product_text(p):
+    file_line = (f"\n📎 Файл: <b>{_esc(p.get('file_name') or 'прикреплён')}</b> (отправится покупателю при выдаче)"
+                 if p.get("file_id") else "\n📎 Файл: <b>нет</b> — нажми «📎 Прикрепить файл софта»")
     return (f"{'✅' if p['active'] else '🚫'} <b>{_esc(p['name'])}</b> (<code>{_esc(p['code'])}</code>)\n"
-            f"Раздел: {_esc(store.PLATFORMS.get(p['platform'], p['platform']))}\n\n"
+            f"Раздел: {_esc(store.PLATFORMS.get(p['platform'], p['platform']))}{file_line}\n\n"
             f"{_esc(p.get('description') or '— без описания —')}\n\n"
             f"<b>Цены:</b>\n" + "\n".join(f"• {_esc(k)} — <b>{v} ₽</b>" for k, v in p["prices"].items()))
 
 def orders_kb():
     rows = [[InlineKeyboardButton(
-        f"#{o['id']} {o['product'][:20]} — {store.STATUS_LABELS.get(o.get('status') or 'new','')}"[:48],
-        callback_data=f"aorder_view|{o['id']}")] for o in store.list_orders(limit=15)]
+        f"#{o['id']} {o['product'][:18]} — {store.STATUS_LABELS.get(o.get('status') or 'new','')}"[:44],
+        callback_data=f"aorder_view|{o['id']}"),
+        InlineKeyboardButton("📤 Файл", callback_data=f"aorder_sendfile|{o['id']}")] for o in store.list_orders(limit=15)]
     rows.append([InlineKeyboardButton("↩ В админку", callback_data="adm_menu")])
     return InlineKeyboardMarkup(rows)
 
@@ -137,16 +147,20 @@ def order_kb(o):
          InlineKeyboardButton("💰 Оплачен", callback_data=f"aorder_status|{oid}|paid")],
         [InlineKeyboardButton("✅ Выдан", callback_data=f"aorder_status|{oid}|done"),
          InlineKeyboardButton("❌ Отменён", callback_data=f"aorder_status|{oid}|cancelled")],
+        [InlineKeyboardButton(f"📤 Отправить файл @{o.get('username') or o.get('user_id')}"[:42], callback_data=f"aorder_sendfile|{oid}")],
         [InlineKeyboardButton("↩ К заказам", callback_data="adm_orders")],
     ])
 
 def order_text(o):
+    p = store.get_product_by_name(o.get("product", ""))
+    file_line = (f"📎 Файл товара: <b>{_esc(p.get('file_name') or 'прикреплён')}</b> ✅"
+                 if p and p.get("file_id") else "📎 Файл товара: <b>нет</b> (прикрепи в 📦 Товары → товар → 📎)")
     return (f"🧾 <b>Заказ #{o['id']}</b>\n\n"
             f"Покупатель: @{_esc(o['username'] or o['user_id'])} (id {o['user_id']})\n"
             f"Товар: <b>{_esc(o['product'])}</b> ({_esc(o['period'])})\n"
             f"Цена: <b>{o['price']} ₽</b>\nДата: {_esc(o.get('created'))}\n"
-            f"Статус: {store.STATUS_LABELS.get(o.get('status') or 'new','')}\n\n"
-            f"Сменить статус 👇 (при «Оплачен/Выдан» бот напишет покупателю)")
+            f"Статус: {store.STATUS_LABELS.get(o.get('status') or 'new','')}\n{file_line}\n\n"
+            f"Сменить статус 👇 или отправь файл кнопкой ниже (при «Выдан» файл уйдёт сам)")
 
 SETTING_LABELS = {
     "payment_text": "💳 Реквизиты оплаты", "channel_url": "📣 Ссылка на канал",
@@ -179,13 +193,67 @@ def platform_add_kb():
          InlineKeyboardButton("🎫 Сертификат iOS", callback_data="aplatform|cert")],
     ])
 
+BANNERS = [("catalog", "🏪 Каталог (главный экран)"), ("device", "📱 Выбор устройства"),
+           ("android", "🤖 Android"), ("ios", "🍎 iOS")]
+
+def _banner_custom_status(key):
+    if store.get_setting(f"banner_{key}"): return "✅ свой"
+    _base = os.path.dirname(os.path.abspath(__file__))
+    for _p in (os.path.join(IMG_DIR, f"custom_{key}.jpg"), os.path.join(_base, f"custom_{key}.jpg")):
+        if os.path.isfile(_p): return "✅ свой"
+    return "🏞 встроенный"
+
+def banners_kb():
+    rows = []
+    for key, label in BANNERS:
+        rows.append([InlineKeyboardButton(f"{label}: {_banner_custom_status(key)}", callback_data=f"abanner_edit|{key}")])
+        if _banner_custom_status(key).startswith("✅"):
+            rows.append([InlineKeyboardButton(f"↩ Вернуть встроенный: {label}", callback_data=f"abanner_del|{key}")])
+    rows.append([InlineKeyboardButton("↩ В админку", callback_data="adm_menu")])
+    return InlineKeyboardMarkup(rows)
+
+def banners_text():
+    return ("🖼 <b>Баннеры магазина</b>\n\n"
+            "Нажми на экран — бот попросит прислать картинку.\n"
+            "Отправь фото следующим сообщением (лучше широкую картинку).\n"
+            "Новый баннер сразу появится в боте у покупателей и в админке.\n\n"
+            + "\n".join(f"• {label}: <b>{_banner_custom_status(k)}</b>" for k, label in BANNERS))
+
 # ---------- утилиты ответов (баннер сверху на экранах админки) ----------
 IMG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "images")
 
-def _photo_bytes(name):
+_PHOTO_BYTES = {}
+_PHOTO_IDS = {}
+
+def _photo_media(name):
+    """Свой баннер из админки (file_id/файл) → кэш Telegram → встроенный файл."""
+    _key = name[:-4] if name.endswith(".jpg") else name
     try:
-        with open(os.path.join(IMG_DIR, name), "rb") as f: return f.read()
-    except Exception: return None
+        _custom = store.get_setting(f"banner_{_key}")
+        if _custom: return _custom
+    except Exception: pass
+    _base = os.path.dirname(os.path.abspath(__file__))
+    for _p in (os.path.join(IMG_DIR, f"custom_{_key}.jpg"), os.path.join(_base, f"custom_{_key}.jpg")):
+        try:
+            with open(_p, "rb") as f: return f.read()
+        except Exception: continue
+    if name in _PHOTO_IDS: return _PHOTO_IDS[name]
+    if name not in _PHOTO_BYTES:
+        _PHOTO_BYTES[name] = None
+        _base = os.path.dirname(os.path.abspath(__file__))
+        for _p in (os.path.join(IMG_DIR, name), os.path.join(_base, name)):
+            try:
+                with open(_p, "rb") as f: _PHOTO_BYTES[name] = f.read(); break
+            except Exception:
+                continue
+    return _PHOTO_BYTES.get(name)
+
+def _remember_photo(name, msg):
+    try:
+        if msg is not None and getattr(msg, "photo", None):
+            _PHOTO_IDS[name] = msg.photo[-1].file_id
+    except Exception:
+        pass
 
 def _banner_for_product(p):
     return {"android": "android.jpg", "ios": "ios.jpg"}.get((p or {}).get("platform"), "catalog.jpg")
@@ -193,12 +261,13 @@ def _banner_for_product(p):
 async def _edit(q, text, kb=None, photo="catalog.jpg"):
     """Экран админки: сверху баннер (если подпись влезает), иначе текст. При неудаче — переслать заново."""
     if photo and len(text) <= 1000:
-        data = _photo_bytes(photo)
+        data = _photo_media(photo)
         if data:
             try:
-                await q.edit_message_media(
+                res = await q.edit_message_media(
                     media=InputMediaPhoto(media=data, caption=text, parse_mode=ParseMode.HTML),
                     reply_markup=kb)
+                _remember_photo(photo, res)
                 return
             except Exception:
                 pass
@@ -214,10 +283,11 @@ async def _edit(q, text, kb=None, photo="catalog.jpg"):
 
 async def _say(update, text, kb=None, photo=None):
     if photo and len(text) <= 1000:
-        data = _photo_bytes(photo)
+        data = _photo_media(photo)
         if data:
-            await update.effective_message.reply_photo(
+            res = await update.effective_message.reply_photo(
                 photo=data, caption=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            _remember_photo(photo, res)
             return
     await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
@@ -226,12 +296,44 @@ async def _expired(q):
     await _edit(q, "🔒 <b>Сессия админки истекла.</b>\nНапиши /admin и введи пароль.")
     return ConversationHandler.END
 
+async def send_order_file(bot_obj, order):
+    """Отправляет покупателю прикреплённый файл товара. True — отправилось."""
+    if not order: return False
+    p = store.get_product(order.get("product_code") or "") if order.get("product_code") else None
+    if not p or not p.get("file_id"):
+        p = store.get_product_by_name(order.get("product", ""))
+    if not p or not p.get("file_id"): return False
+    desc = re.sub(r"</?[a-zA-Z][^>]*>", "", p.get("description") or "").strip()
+    caption = (f"📦 Твой товар по заказу #{order['id']}\n{p['name']} ({order.get('period','')})"
+               + (f"\n\n{desc}" if desc else "") + "\n\nПриятной игры! 🎮")[:1000]
+    try:
+        ft = p.get("file_type") or "document"
+        if ft == "photo":
+            await bot_obj.send_photo(order["user_id"], photo=p["file_id"], caption=caption)
+        elif ft == "video":
+            await bot_obj.send_video(order["user_id"], video=p["file_id"], caption=caption)
+        elif ft == "animation":
+            await bot_obj.send_animation(order["user_id"], animation=p["file_id"], caption=caption)
+        elif ft == "audio":
+            await bot_obj.send_audio(order["user_id"], audio=p["file_id"], caption=caption)
+        else:
+            await bot_obj.send_document(order["user_id"], document=p["file_id"], caption=caption)
+        return True
+    except Exception:
+        return False
+
 async def _notify(ctx, order):
     if not order or (order.get("status") or "") not in ("paid", "done"): return
-    text = ("💰 Оплата по заказу <b>#%s</b> подтверждена! Ожидай товар." % order["id"]
-            if order["status"] == "paid" else
-            "✅ Товар по заказу <b>#%s</b> выдан! Приятной игры 🎮" % order["id"])
-    try: await ctx.bot.send_message(order["user_id"], text, parse_mode=ParseMode.HTML)
+    try:
+        if order["status"] == "paid":
+            await ctx.bot.send_message(order["user_id"],
+                "💰 Оплата по заказу <b>#%s</b> подтверждена! Товар скоро будет выдан." % order["id"],
+                parse_mode=ParseMode.HTML)
+        else:  # done — выдаём файл (если прикреплён), иначе просто текст
+            if not await send_order_file(ctx.bot, order):
+                await ctx.bot.send_message(order["user_id"],
+                    "✅ Товар по заказу <b>#%s</b> выдан! Админ отправит файл вручную, если ещё не отправил." % order["id"],
+                    parse_mode=ParseMode.HTML)
     except Exception: pass
 
 # ---------- вход по паролю ----------
@@ -307,6 +409,24 @@ async def route(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return _set(ctx, MENU)
     if data == "adm_settings":
         await _edit(q, settings_text(), settings_kb()); return _set(ctx, SETTINGS)
+    if data == "adm_banners":
+        await _edit(q, banners_text(), banners_kb()); return _set(ctx, SETTINGS)
+    if parts[0] == "abanner_edit" and len(parts) == 2:
+        key = parts[1]
+        label = dict(BANNERS).get(key, key)
+        ctx.user_data["pending"] = {"action": "banner", "key": key}
+        await _edit(q, f"🖼 <b>Баннер: {label}</b>\n\nОтправь картинку <b>следующим сообщением</b> (фото — лучше всего).\n<i>/cancel — отмена</i>")
+        return _set(ctx, BANNER_INPUT)
+    if parts[0] == "abanner_del" and len(parts) == 2:
+        key = parts[1]
+        store.set_setting(f"banner_{key}", "")
+        _base = os.path.dirname(os.path.abspath(__file__))
+        for _p in (os.path.join(IMG_DIR, f"custom_{key}.jpg"), os.path.join(_base, f"custom_{key}.jpg")):
+            try: os.remove(_p)
+            except Exception: pass
+        _PHOTO_IDS.pop(f"{key}.jpg", None); _PHOTO_BYTES.pop(f"{key}.jpg", None)
+        await q.answer("Вернул встроенный баннер 🏞")
+        await _edit(q, banners_text(), banners_kb()); return _set(ctx, SETTINGS)
     if data == "adm_changepass":
         ctx.user_data["pending"] = {"action": "change_pass_old"}
         await _edit(q, "🔐 <b>Смена пароля админки</b>\n\nШаг 1/2. Введи ТЕКУЩИЙ пароль:\n<i>/cancel — отмена</i>")
@@ -345,6 +465,23 @@ async def route(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         }
         await _edit(q, prompts.get(field, "Введи новое значение:") + "\n<i>/cancel — отмена</i>")
         return _set(ctx, EDIT_PRICES if field == "prices" else EDIT_FIELD)
+    if parts[0] == "aprod_file" and len(parts) == 2:
+        p = store.get_product(parts[1])
+        if not p: return _set(ctx, PROD_LIST)
+        ctx.user_data["pending"] = {"action": "file", "code": p["code"]}
+        cur = f"\nСейчас прикреплён: <b>{_esc(p.get('file_name') or 'файл')}</b> — отправь новый, чтобы заменить." if p.get("file_id") else ""
+        await _edit(q, f"📎 <b>Файл товара «{_esc(p['name'])}»</b>{cur}\n\n"
+                       f"Отправь файл <b>следующим сообщением</b>:\n"
+                       f"• софт (APK/ZIP/IPA и др.) — кнопкой 📎 «Файл» (документом), так качество не потеряется;\n"
+                       f"• можно также фото/видео.\n\n"
+                       f"Файл отправится покупателю, когда заказ будет выдан.\n<i>/cancel — отмена</i>")
+        return _set(ctx, FILE_INPUT)
+    if parts[0] == "aprod_file_del" and len(parts) == 2:
+        store.clear_product_file(parts[1])
+        p = store.get_product(parts[1])
+        await q.answer("Файл убран 🗑")
+        if p: await _edit(q, "Файл товара убран 🗑\n\n" + product_text(p), product_kb(p), photo=_banner_for_product(p))
+        return _set(ctx, PROD_FIELD)
     if parts[0] == "aprod_delete" and len(parts) == 2:
         p = store.get_product(parts[1])
         if not p: return _set(ctx, PROD_LIST)
@@ -380,6 +517,23 @@ async def route(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await _notify(ctx, order)
             await _edit(q, order_text(order), order_kb(order))
         return _set(ctx, ORDER_VIEW)
+    if parts[0] == "aorder_sendfile" and len(parts) == 2:
+        try: oid = int(parts[1])
+        except Exception: return _set(ctx, ORDER_VIEW)
+        order = next((x for x in store.list_orders(limit=500) if x["id"] == oid), None)
+        if not order: return _set(ctx, ORDER_VIEW)
+        if (order.get("status") or "new") not in ("paid", "done"):
+            await q.answer("⚠️ Сначала отметь заказ «💰 Оплачен» — файл уходит только оплатившему покупателю", show_alert=True)
+            await _edit(q, order_text(order), order_kb(order))
+            return _set(ctx, ORDER_VIEW)
+        if await send_order_file(ctx.bot, order):
+            if (order.get("status") or "new") != "done":
+                order = store.set_order_status(oid, "done") or order
+            await q.answer("📤 Файл отправлен покупателю", show_alert=True)
+        else:
+            await q.answer("⚠️ У товара нет файла. Прикрепи его: 📦 Товары → товар → 📎 Файл", show_alert=True)
+        await _edit(q, order_text(order), order_kb(order))
+        return _set(ctx, ORDER_VIEW)
 
     if parts[0] == "aset_edit" and len(parts) == 2:
         key = parts[1]
@@ -392,6 +546,72 @@ async def route(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     return _set(ctx, ctx.user_data.get("_state", MENU))
 
+# ---------- приём баннера ----------
+async def banner_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not has_session(update.effective_user.id):
+        await _say(update, "🔒 Сессия истекла. Напиши /admin и введи пароль.")
+        return ConversationHandler.END
+    pend = ctx.user_data.get("pending") or {}
+    key = pend.get("key") or "catalog"
+    label = dict(BANNERS).get(key, key)
+    msg = update.effective_message
+    try:
+        if getattr(msg, "photo", None):
+            fid = msg.photo[-1].file_id
+            store.set_setting(f"banner_{key}", fid)
+            _base = os.path.dirname(os.path.abspath(__file__))
+            for _p in (os.path.join(IMG_DIR, f"custom_{key}.jpg"), os.path.join(_base, f"custom_{key}.jpg")):
+                try: os.remove(_p)
+                except Exception: pass
+        elif getattr(msg, "document", None):
+            # картинка документом: скачиваем байты на сервер как custom_<key>.jpg
+            tg_file = await ctx.bot.get_file(msg.document.file_id)
+            data = await tg_file.download_as_bytearray()
+            os.makedirs(IMG_DIR, exist_ok=True)
+            with open(os.path.join(IMG_DIR, f"custom_{key}.jpg"), "wb") as f: f.write(bytes(data))
+            store.set_setting(f"banner_{key}", "")
+        else:
+            await _say(update, "⚠️ Это не картинка. Отправь БАННЕР фото или картинку-документ следующим сообщением (или /cancel).")
+            return _set(ctx, BANNER_INPUT)
+    except Exception as e:
+        await _say(update, f"⚠️ Не удалось поставить баннер: {e}\nПопробуй прислать картинку ещё раз (или /cancel).")
+        return _set(ctx, BANNER_INPUT)
+    _PHOTO_IDS.pop(f"{key}.jpg", None); _PHOTO_BYTES.pop(f"{key}.jpg", None)
+    ctx.user_data["pending"] = {}
+    await _say(update, f"✅ <b>Баннер «{label}» поставлен!</b>\nОн уже сверху в боте у покупателей.\n\n" + banners_text(), banners_kb(), photo=f"{key}.jpg")
+    return _set(ctx, SETTINGS)
+
+# ---------- приём файла товара ----------
+async def file_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not has_session(uid):
+        await _say(update, "🔒 Сессия истекла. Напиши /admin и введи пароль.")
+        return ConversationHandler.END
+    pend = ctx.user_data.get("pending") or {}
+    code = pend.get("code")
+    msg = update.effective_message
+    file_id = file_type = file_name = None
+    if getattr(msg, "document", None):
+        file_id, file_type, file_name = msg.document.file_id, "document", (msg.document.file_name or "файл")
+    elif getattr(msg, "photo", None):
+        file_id, file_type, file_name = msg.photo[-1].file_id, "photo", "фото"
+    elif getattr(msg, "video", None):
+        file_id, file_type, file_name = msg.video.file_id, "video", (msg.video.file_name or "видео")
+    elif getattr(msg, "animation", None):
+        file_id, file_type, file_name = msg.animation.file_id, "animation", (msg.animation.file_name or "анимация")
+    elif getattr(msg, "audio", None):
+        file_id, file_type, file_name = msg.audio.file_id, "audio", (msg.audio.file_name or "аудио")
+    if not file_id or not code:
+        await _say(update, "⚠️ Это не файл. Отправь файл кнопкой 📎 («Файл»/документ) следующим сообщением, или /cancel.")
+        return _set(ctx, FILE_INPUT)
+    store.set_product_file(code, file_id, file_type, file_name)
+    ctx.user_data["pending"] = {}
+    p = store.get_product(code)
+    await _say(update, f"✅ <b>Файл прикреплён к товару!</b>\nИмя: {_esc(file_name)}\n"
+                       f"Покупатель получит его при выдаче заказа (статус «✅ Выдан» или кнопка «📤 Отправить файл»).\n\n"
+                       + product_text(p), product_kb(p), photo=_banner_for_product(p))
+    return _set(ctx, PROD_FIELD)
+
 # ---------- текстовый ввод (добавление / правки / настройки / пароль) ----------
 async def handle_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
@@ -403,6 +623,14 @@ async def handle_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await cancel(update, ctx)
     pend = ctx.user_data.get("pending") or {}
     action = pend.get("action")
+
+    if action == "banner":
+        await _say(update, "⚠️ Нужна именно КАРТИНКА. Отправь баннер фото следующим сообщением, или /cancel.")
+        return _set(ctx, BANNER_INPUT)
+
+    if action == "file":
+        await _say(update, "⚠️ Нужен именно ФАЙЛ, а не текст. Нажми 📎 и отправь софт как «Файл» (документ), или /cancel.")
+        return _set(ctx, FILE_INPUT)
 
     if action == "add":
         new = pend.setdefault("new", {})
@@ -505,6 +733,8 @@ def conversation():
             ORDERS: [cb], ORDER_VIEW: [cb],
             SETTINGS: [cb], SETTING_INPUT: [tx],
             CHANGE_PASS: [tx],
+            FILE_INPUT: [MessageHandler(filters.Document.ALL | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.AUDIO, file_input), tx],
+            BANNER_INPUT: [MessageHandler(filters.PHOTO | filters.Document.ALL, banner_input), tx],
         },
         fallbacks=[CommandHandler("cancel", cancel), CommandHandler("adminlogout", logout_cmd)],
         allow_reentry=True,

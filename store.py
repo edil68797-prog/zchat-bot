@@ -10,8 +10,14 @@ STATUS_LABELS = {"new": "🆕 Новый", "paid": "💰 Оплачен", "done"
 PLATFORMS = {"android": "🤖 Android", "ios": "🍎 iOS", "gmail": "✉️ Gmail", "cert": "🍎 Сертификат iOS"}
 
 def _conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except Exception:
+        pass
     return conn
 
 def _hash(password, salt):
@@ -24,18 +30,26 @@ def init_db():
     c.execute("CREATE TABLE IF NOT EXISTS users(user_id INTEGER PRIMARY KEY, username TEXT, first_seen TEXT)")
     c.execute("""CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER, username TEXT, product TEXT, period TEXT, price INTEGER, created TEXT,
-        status TEXT DEFAULT 'new')""")
+        status TEXT DEFAULT 'new', product_code TEXT)""")
     c.execute("""CREATE TABLE IF NOT EXISTS products(code TEXT PRIMARY KEY, name TEXT, platform TEXT,
-        description TEXT, prices_json TEXT, active INTEGER DEFAULT 1, sort_order INTEGER DEFAULT 0)""")
+        description TEXT, prices_json TEXT, active INTEGER DEFAULT 1, sort_order INTEGER DEFAULT 0,
+        file_id TEXT, file_type TEXT, file_name TEXT)""")
     c.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
     # миграция: статус в старых заказах
     cols = [r[1] for r in c.execute("PRAGMA table_info(orders)").fetchall()]
     if "status" not in cols:
         c.execute("ALTER TABLE orders ADD COLUMN status TEXT DEFAULT 'new'")
+    if "product_code" not in cols:
+        c.execute("ALTER TABLE orders ADD COLUMN product_code TEXT")
+    # миграция: файл товара (file_id из Telegram, куда бот шлёт софт покупателю)
+    pcols = [r[1] for r in c.execute("PRAGMA table_info(products)").fetchall()]
+    for col in ("file_id", "file_type", "file_name"):
+        if col not in pcols:
+            c.execute(f"ALTER TABLE products ADD COLUMN {col} TEXT")
     # товары из config.py — только если таблица пустая (дальше правишь в админке)
     if c.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 0:
         for i, (code, p) in enumerate(config.PRODUCTS.items()):
-            c.execute("INSERT INTO products VALUES(?,?,?,?,?,?,?)",
+            c.execute("INSERT INTO products(code,name,platform,description,prices_json,active,sort_order) VALUES(?,?,?,?,?,?,?)",
                       (code, p["name"], p["platform"], p.get("desc", ""),
                        json.dumps(p["prices"], ensure_ascii=False), 1, i))
     # настройки из config.py — только если ещё не заданы
@@ -62,11 +76,11 @@ def save_user(u):
               (u.id, u.username or "", datetime.now().isoformat(timespec="seconds")))
     c.commit(); c.close()
 
-def save_order(u, product, period, price):
+def save_order(u, product, period, price, code=None):
     c = _conn()
-    cur = c.execute("INSERT INTO orders(user_id,username,product,period,price,created,status) VALUES(?,?,?,?,?,?, 'new')",
+    cur = c.execute("INSERT INTO orders(user_id,username,product,period,price,created,status,product_code) VALUES(?,?,?,?,?,?, 'new', ?)",
                     (u.id, u.username or "", product, period, price,
-                     datetime.now().isoformat(timespec="seconds")))
+                     datetime.now().isoformat(timespec="seconds"), code or ""))
     oid = cur.lastrowid; c.commit(); c.close()
     return oid
 
@@ -140,7 +154,7 @@ def save_product(code, name, platform, description, prices, active=True):
                   (name, platform, description, json.dumps(prices, ensure_ascii=False), 1 if active else 0, code))
     else:
         nxt = c.execute("SELECT COALESCE(MAX(sort_order),-1)+1 FROM products").fetchone()[0]
-        c.execute("INSERT INTO products VALUES(?,?,?,?,?,?,?)",
+        c.execute("INSERT INTO products(code,name,platform,description,prices_json,active,sort_order) VALUES(?,?,?,?,?,?,?)",
                   (code, name, platform, description, json.dumps(prices, ensure_ascii=False), 1 if active else 0, nxt))
     c.commit(); c.close()
     return get_product(code)
@@ -150,6 +164,23 @@ def delete_product(code):
 
 def set_product_active(code, active):
     c = _conn(); c.execute("UPDATE products SET active=? WHERE code=?", (1 if active else 0, code))
+    c.commit(); c.close()
+
+def get_product_by_name(name):
+    c = _conn()
+    rows = [_product_row(r) for r in c.execute(
+        "SELECT * FROM products WHERE name=? ORDER BY (file_id IS NOT NULL) DESC, active DESC", (name,)).fetchall()]
+    c.close(); return rows[0] if rows else None
+
+def set_product_file(code, file_id, file_type, file_name=""):
+    c = _conn()
+    c.execute("UPDATE products SET file_id=?, file_type=?, file_name=? WHERE code=?",
+              (file_id, file_type, file_name or "", code))
+    c.commit(); c.close()
+
+def clear_product_file(code):
+    c = _conn()
+    c.execute("UPDATE products SET file_id=NULL, file_type=NULL, file_name='' WHERE code=?", (code,))
     c.commit(); c.close()
 
 # ---------- настройки ----------
@@ -171,6 +202,12 @@ def save_settings(data):
         if k in data:
             c.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                       (k, str(data[k] or "")))
+    c.commit(); c.close()
+
+def set_setting(key, value):
+    c = _conn()
+    c.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+              (key, str(value or "")))
     c.commit(); c.close()
 
 # ---------- пароль админки ----------

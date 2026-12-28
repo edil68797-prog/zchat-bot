@@ -76,29 +76,62 @@ def product_kb(code, p):
     return InlineKeyboardMarkup(rows)
 
 # ---------- показ экранов с фото ----------
-async def show_photo(target, image_name, text, keyboard, caption_prefix=None):
-    path = os.path.join(IMG, image_name)
-    full_text = (caption_prefix + "\n\n" if caption_prefix else "") + text
+_PHOTO_BYTES = {}
+_PHOTO_IDS = {}
+
+def _photo_media(image_name):
+    """Свой баннер из админки → кэш Telegram file_id → встроенный файл (images/ или корень)."""
+    _key = image_name[:-4] if image_name.endswith(".jpg") else image_name
     try:
-        with open(path, "rb") as f: photo = f.read()
-    except FileNotFoundError: photo = None
+        _custom = store.get_setting(f"banner_{_key}")
+        if _custom: return _custom
+    except Exception: pass
+    for _p in (os.path.join(IMG, f"custom_{_key}.jpg"), os.path.join(BASE, f"custom_{_key}.jpg")):
+        try:
+            with open(_p, "rb") as f: return f.read()
+        except Exception: continue
+    if image_name in _PHOTO_IDS: return _PHOTO_IDS[image_name]
+    if image_name not in _PHOTO_BYTES:
+        _PHOTO_BYTES[image_name] = None
+        for _p in (os.path.join(IMG, image_name), os.path.join(BASE, image_name)):
+            try:
+                with open(_p, "rb") as f: _PHOTO_BYTES[image_name] = f.read(); break
+            except FileNotFoundError:
+                continue
+    return _PHOTO_BYTES.get(image_name)
+
+def _remember_photo(image_name, msg):
+    try:
+        if msg is not None and getattr(msg, "photo", None):
+            _PHOTO_IDS[image_name] = msg.photo[-1].file_id
+    except Exception:
+        pass
+
+async def show_photo(target, image_name, text, keyboard, caption_prefix=None):
+    full_text = (caption_prefix + "\n\n" if caption_prefix else "") + text
+    photo = _photo_media(image_name)
     if hasattr(target, "edit_message_media"):  # CallbackQuery
         q = target
         if photo:
             try:
-                await q.edit_message_media(
+                res = await q.edit_message_media(
                     media=InputMediaPhoto(media=photo, caption=full_text, parse_mode=ParseMode.HTML),
                     reply_markup=keyboard)
+                _remember_photo(image_name, res)
                 return
             except Exception:
                 pass
         try: await q.message.delete()
         except Exception: pass
         chat = q.message.chat
-        if photo: await chat.send_photo(photo=photo, caption=full_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        if photo:
+            res = await chat.send_photo(photo=photo, caption=full_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+            _remember_photo(image_name, res)
         else: await chat.send_message(full_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
     else:
-        if photo: await target.reply_photo(photo=photo, caption=full_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        if photo:
+            res = await target.reply_photo(photo=photo, caption=full_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+            _remember_photo(image_name, res)
         else: await target.reply_text(full_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
 async def show_catalog(target, prefix=None):
@@ -146,7 +179,7 @@ def admin_home():
            f"🌐 Полная веб-админка с паролем — открой <b>https://адрес-твоего-бота/admin</b>\n"
            f"(адрес сервиса смотри на Render). Там добавляются товары, меняются цены, "
            f"статусы заказов, реквизиты и пароль.\n"
-           f"🔐 Сменить пароль веб-админки из Telegram: <code>/adminpass новый_пароль</code>")
+           f"🔐 Пароль меняется только в панели /admin: сначала текущий, потом новый.")
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("📦 Товары", callback_data="adm_products"),
          InlineKeyboardButton("🧾 Заказы", callback_data="adm_orders")],
@@ -301,7 +334,7 @@ async def callbacks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         p = store.get_product(code)
         if not p: return
         price = p["prices"].get(period, 0)
-        oid = store.save_order(u, p["name"], period, price)
+        oid = store.save_order(u, p["name"], period, price, code=code)
         if config.ADMIN_ID:
             try:
                 await ctx.bot.send_message(config.ADMIN_ID,
@@ -324,10 +357,15 @@ _LOOP = {}
 
 async def _send_status(order):
     if (order.get("status") or "") not in ("paid", "done"): return
-    text = ("💰 Оплата по заказу <b>#%s</b> подтверждена! Ожидай товар." % order["id"]
-            if order["status"] == "paid" else
-            "✅ Товар по заказу <b>#%s</b> выдан! Приятной игры 🎮" % order["id"])
-    try: await _LOOP["bot"].send_message(order["user_id"], text, parse_mode=ParseMode.HTML)
+    try:
+        if order["status"] == "done":
+            # выдача: сначала прикреплённый файл товара, если есть
+            if await admin_tg.send_order_file(_LOOP["bot"], order):
+                return
+            text = "✅ Товар по заказу <b>#%s</b> выдан! Приятной игры 🎮" % order["id"]
+        else:
+            text = "💰 Оплата по заказу <b>#%s</b> подтверждена! Ожидай товар." % order["id"]
+        await _LOOP["bot"].send_message(order["user_id"], text, parse_mode=ParseMode.HTML)
     except Exception: pass
 
 def _notify_status(order):
@@ -348,7 +386,7 @@ def main():
         threading.Event().wait(); return
     if not config.BOT_TOKEN:
         raise SystemExit("❌ Не задан BOT_TOKEN. См. README.md (.env / переменные окружения хостинга)")
-    app = Application.builder().token(config.BOT_TOKEN).post_init(_post_init).build()
+    app = Application.builder().token(config.BOT_TOKEN).post_init(_post_init).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("profile", profile))
