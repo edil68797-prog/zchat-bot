@@ -162,18 +162,10 @@ async def admin_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 async def adminpass_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.effective_message.reply_text("⛔ Нет доступа.")
-        return
-    new = " ".join(ctx.args or []).strip()
-    try:
-        store.set_password(new)
-    except Exception as e:
-        await update.effective_message.reply_text(f"⚠️ {e}\nПример: /adminpass moy_parol_2026")
-        return
+    # Смена пароля — ТОЛЬКО через /admin после ввода ТЕКУЩЕГО пароля (без обходов).
     await update.effective_message.reply_text(
-        "🔐 Пароль веб-админки обновлён. Вход: https://адрес-твоего-бота/admin\n"
-        "Удали это сообщение с паролем, чтобы оно не светилось в чате.")
+        "🔐 Пароль меняется только так: отправь /admin → вход по текущему паролю → кнопка «🔐 Пароль» → сначала текущий, потом новый.\n"
+        "Командой без пароля пароль не поменять.")
 
 async def _admin_products_view():
     ps = store.list_products()
@@ -240,10 +232,10 @@ async def callbacks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     data = q.data or ""
     store.save_user(u)
 
-    # админка в Telegram — только владельцу
+    # легаси-кнопки админки: работают только после входа по паролю через /admin
     if data.startswith("adm_"):
-        if not is_admin(u.id):
-            await q.answer("⛔ Нет доступа", show_alert=True); return
+        if not admin_tg.has_session(u.id):
+            await q.answer("🔒 Откройте /admin и введите пароль", show_alert=True); return
         if data == "adm_menu":
             txt, kb = admin_home(); await q.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "adm_products":
@@ -360,8 +352,10 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("profile", profile))
-    app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("adminpass", adminpass_cmd))
+    # /admin в боте: пароль -> панель (товары/заказы/настройки). ДО общих хэндлеров!
+    app.add_handler(admin_tg.conversation())
+    app.add_handler(CommandHandler("adminlogout", admin_tg.logout_cmd))
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply_buttons))
     log.info("Z CHAT bot + админка запущены. ADMIN_ID=%s", config.ADMIN_ID or "не задан")

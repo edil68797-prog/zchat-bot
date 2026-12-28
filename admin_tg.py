@@ -6,8 +6,8 @@
 Пароль тот же, что и у веб-админки (store.set_password / ADMIN_PASSWORD / стартовый admin123).
 Выход: кнопка «🔒 Выйти», /adminlogout или /cancel. Отмена ввода: /cancel.
 """
-import html, re, time
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+import html, os, re, time
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
     CallbackQueryHandler, CommandHandler, ContextTypes,
@@ -179,12 +179,46 @@ def platform_add_kb():
          InlineKeyboardButton("🎫 Сертификат iOS", callback_data="aplatform|cert")],
     ])
 
-# ---------- утилиты ответов ----------
-async def _edit(q, text, kb=None):
-    try: await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+# ---------- утилиты ответов (баннер сверху на экранах админки) ----------
+IMG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "images")
+
+def _photo_bytes(name):
+    try:
+        with open(os.path.join(IMG_DIR, name), "rb") as f: return f.read()
+    except Exception: return None
+
+def _banner_for_product(p):
+    return {"android": "android.jpg", "ios": "ios.jpg"}.get((p or {}).get("platform"), "catalog.jpg")
+
+async def _edit(q, text, kb=None, photo="catalog.jpg"):
+    """Экран админки: сверху баннер (если подпись влезает), иначе текст. При неудаче — переслать заново."""
+    if photo and len(text) <= 1000:
+        data = _photo_bytes(photo)
+        if data:
+            try:
+                await q.edit_message_media(
+                    media=InputMediaPhoto(media=data, caption=text, parse_mode=ParseMode.HTML),
+                    reply_markup=kb)
+                return
+            except Exception:
+                pass
+    try:
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+    except Exception:
+        pass
+    try: await q.message.delete()
+    except Exception: pass
+    try: await q.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     except Exception: pass
 
-async def _say(update, text, kb=None):
+async def _say(update, text, kb=None, photo=None):
+    if photo and len(text) <= 1000:
+        data = _photo_bytes(photo)
+        if data:
+            await update.effective_message.reply_photo(
+                photo=data, caption=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            return
     await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 async def _expired(q):
@@ -222,7 +256,7 @@ async def password_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         _sessions[uid] = time.time() + SESSION_TTL
         _fails.pop(uid, None)
         ctx.user_data["pending"] = {}
-        await _say(update, "✅ <b>Пароль верный, вход выполнен!</b> Сессия — 1 час.\n\n" + menu_text(), menu_kb())
+        await _say(update, "✅ <b>Пароль верный, вход выполнен!</b> Сессия — 1 час.\n\n" + menu_text(), menu_kb(), photo="catalog.jpg")
         return _set(ctx, MENU)
     left = _fail(uid)
     if left <= 0:
@@ -234,7 +268,7 @@ async def password_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data["pending"] = {}
     if has_session(update.effective_user.id):
-        await _say(update, "Отменено. Ты в админке 👇\n\n" + menu_text(), menu_kb())
+        await _say(update, "Отменено. Ты в админке 👇\n\n" + menu_text(), menu_kb(), photo="catalog.jpg")
         return _set(ctx, MENU)
     await _say(update, "Отменено. Напиши /admin, когда будешь готов.")
     return ConversationHandler.END
@@ -274,8 +308,8 @@ async def route(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if data == "adm_settings":
         await _edit(q, settings_text(), settings_kb()); return _set(ctx, SETTINGS)
     if data == "adm_changepass":
-        ctx.user_data["pending"] = {"action": "change_pass"}
-        await _edit(q, "🔐 <b>Смена пароля админки</b>\n\nВведи НОВЫЙ пароль (минимум 6 символов):\n<i>/cancel — отмена</i>")
+        ctx.user_data["pending"] = {"action": "change_pass_old"}
+        await _edit(q, "🔐 <b>Смена пароля админки</b>\n\nШаг 1/2. Введи ТЕКУЩИЙ пароль:\n<i>/cancel — отмена</i>")
         return _set(ctx, CHANGE_PASS)
 
     if data == "aprod_add":
@@ -285,19 +319,19 @@ async def route(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if parts[0] == "aprod_view" and len(parts) == 2:
         p = store.get_product(parts[1])
         if not p: await q.answer("Товар не найден", show_alert=True); return _set(ctx, PROD_LIST)
-        await _edit(q, product_text(p), product_kb(p)); return _set(ctx, PROD_FIELD)
+        await _edit(q, product_text(p), product_kb(p), photo=_banner_for_product(p)); return _set(ctx, PROD_FIELD)
     if parts[0] == "aprod_toggle" and len(parts) == 2:
         p = store.get_product(parts[1])
         if p: store.set_product_active(p["code"], not p["active"])
         p = store.get_product(parts[1])
-        if p: await _edit(q, product_text(p), product_kb(p))
+        if p: await _edit(q, product_text(p), product_kb(p), photo=_banner_for_product(p))
         return _set(ctx, PROD_FIELD)
     if parts[0] == "aprod_platform" and len(parts) == 3:
         p = store.get_product(parts[1])
         if p:
             store.save_product(p["code"], p["name"], parts[2], p.get("description") or "", p["prices"], p["active"])
             p = store.get_product(p["code"])
-            await _edit(q, product_text(p), product_kb(p))
+            await _edit(q, product_text(p), product_kb(p), photo=_banner_for_product(p))
         return _set(ctx, PROD_FIELD)
     if parts[0] == "aprod_edit" and len(parts) == 3:
         code, field = parts[1], parts[2]
@@ -398,7 +432,7 @@ async def handle_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             p = store.save_product(new["code"], new["name"], new.get("platform", "android"),
                                    new.get("description", ""), prices, True)
             ctx.user_data["pending"] = {}
-            await _say(update, "✅ <b>Товар добавлен и уже в боте!</b>\n\n" + product_text(p), product_kb(p))
+            await _say(update, "✅ <b>Товар добавлен и уже в боте!</b>\n\n" + product_text(p), product_kb(p), photo=_banner_for_product(p))
             return _set(ctx, PROD_FIELD)
         return _set(ctx, MENU)
 
@@ -421,7 +455,7 @@ async def handle_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         store.save_product(p["code"], name, p["platform"], desc, prices, p["active"])
         ctx.user_data["pending"] = {}
         p = store.get_product(p["code"])
-        await _say(update, "✅ <b>Сохранено!</b>\n\n" + product_text(p), product_kb(p))
+        await _say(update, "✅ <b>Сохранено!</b>\n\n" + product_text(p), product_kb(p), photo=_banner_for_product(p))
         return _set(ctx, PROD_FIELD)
 
     if action == "setting":
@@ -429,20 +463,29 @@ async def handle_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         value = "" if text == "-" else text
         store.save_settings({key: value})
         ctx.user_data["pending"] = {}
-        await _say(update, "✅ <b>Сохранено!</b>\n\n" + settings_text(), settings_kb())
+        await _say(update, "✅ <b>Сохранено!</b>\n\n" + settings_text(), settings_kb(), photo="catalog.jpg")
         return _set(ctx, SETTINGS)
 
-    if action == "change_pass":
+    if action == "change_pass_old":
+        # пароль меняет ТОЛЬКО после ввода текущего правильного пароля
+        if not store.check_password(text):
+            await _say(update, "❌ Текущий пароль неверный. Смена отменена.\nВведи ТЕКУЩИЙ пароль ещё раз (или /cancel):")
+            return _set(ctx, CHANGE_PASS)
+        pend["action"] = "change_pass_new"
+        await _say(update, "✅ Текущий пароль верный.\nШаг 2/2. Введи НОВЫЙ пароль (минимум 6 символов):\n<i>/cancel — отмена</i>")
+        return _set(ctx, CHANGE_PASS)
+
+    if action == "change_pass_new":
         try:
             store.set_password(text)
         except Exception as e:
             await _say(update, f"⚠️ {e}\nПопробуй ещё раз (или /cancel):")
             return _set(ctx, CHANGE_PASS)
         ctx.user_data["pending"] = {}
-        await _say(update, "🔐 <b>Пароль админки изменён!</b>\nЗапомни его и удали это сообщение.\n\n" + menu_text(), menu_kb())
+        await _say(update, "🔐 <b>Пароль админки изменён!</b>\nЗапомни его и удали это сообщение.\n\n" + menu_text(), menu_kb(), photo="catalog.jpg")
         return _set(ctx, MENU)
 
-    await _say(update, "Выбери пункт в меню 👇\n\n" + menu_text(), menu_kb())
+    await _say(update, "Выбери пункт в меню 👇\n\n" + menu_text(), menu_kb(), photo="catalog.jpg")
     return _set(ctx, MENU)
 
 TEXT = filters.TEXT & ~filters.COMMAND
