@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: zchat-bot
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_ID
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: CHANNEL_URL
+        sync: false
+      - key: REVIEWS_URL
+        sync: false
+      - key: SUPPORT_URL
+        sync: false
+      - key: CERT_URL
+        sync: false

@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Z CHAT — Админ панель</title>
+<style>
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0b12;color:#eee}
+  a{color:#ff5b74}
+  .wrap{max-width:1080px;margin:0 auto;padding:18px}
+  header{display:flex;align-items:center;gap:14px;padding:10px 0 18px}
+  header img{width:58px;height:58px;border-radius:50%;border:2px solid #e51e3c;object-fit:cover}
+  header h1{margin:0;font-size:22px} header p{margin:2px 0 0;color:#9a9ab0;font-size:13px}
+  .card{background:#161622;border:1px solid #26263a;border-radius:14px;padding:18px;margin:14px 0}
+  input,select,textarea{width:100%;background:#0e0e18;border:1px solid #30304a;color:#eee;border-radius:10px;padding:11px 12px;font-size:15px;margin:5px 0 12px}
+  textarea{min-height:84px;resize:vertical} label{font-size:13px;color:#b9b9cd;font-weight:600}
+  button{background:#e51e3c;color:#fff;border:0;border-radius:10px;padding:11px 18px;font-size:15px;font-weight:700;cursor:pointer}
+  button:hover{background:#ff3355} button.ghost{background:#23233a} button.ghost:hover{background:#30304e}
+  button.small{padding:7px 12px;font-size:13px;margin:2px} button.danger{background:#5a1522}
+  .hidden{display:none!important}
+  .tabs{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 4px}
+  .tabs button{background:#23233a} .tabs button.active{background:#e51e3c}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:12px}
+  .stat{background:#161622;border:1px solid #26263a;border-radius:14px;padding:16px;text-align:center}
+  .stat b{font-size:26px;display:block} .stat span{color:#9a9ab0;font-size:13px}
+  table{width:100%;border-collapse:collapse;font-size:14px} th,td{padding:9px 8px;border-bottom:1px solid #26263a;text-align:left;vertical-align:top}
+  th{color:#9a9ab0;font-size:12px;text-transform:uppercase}
+  .badge{display:inline-block;padding:2px 9px;border-radius:20px;background:#23233a;font-size:12px}
+  .on{color:#5be38a}.off{color:#ff5b74}
+  .row2{display:grid;grid-template-columns:1fr 1fr;gap:14px} @media(max-width:640px){.row2{grid-template-columns:1fr} table{font-size:12px}}
+  #toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:#1d1d30;border:1px solid #e51e3c;color:#fff;padding:12px 20px;border-radius:12px;display:none;z-index:9;max-width:90vw;text-align:center}
+  .loginbox{max-width:420px;margin:9vh auto;text-align:center}
+  .loginbox img{width:130px;height:130px;border-radius:50%;border:3px solid #e51e3c;object-fit:cover}
+  .hint{color:#9a9ab0;font-size:13px;line-height:1.5}
+</style>
+</head>
+<body>
+<div class="wrap" id="loginWrap">
+  <div class="loginbox card">
+    <img src="/images/logo_z.png" alt="Z CHAT">
+    <h2>Z CHAT — Админ панель</h2>
+    <form id="loginForm">
+      <label style="text-align:left;display:block">Пароль админки</label>
+      <input type="password" id="password" placeholder="Введи пароль" autocomplete="current-password" required>
+      <button type="submit" style="width:100%">Войти 🔐</button>
+    </form>
+    <p class="hint">Первый вход: пароль задан при запуске (<b>admin123</b>, если не менял в Environment).<br>Сразу смени его в разделе «Настройки».</p>
+  </div>
+</div>
+
+<div class="wrap hidden" id="appWrap">
+  <header>
+    <img src="/images/logo_z.png" alt="Z">
+    <div style="flex:1"><h1>Z CHAT — Админ панель</h1><p>Товары, цены, заказы и настройки магазина</p></div>
+    <button class="ghost" id="logoutBtn">Выйти</button>
+  </header>
+
+  <div class="tabs">
+    <button data-tab="dash" class="active">📊 Обзор</button>
+    <button data-tab="products">📦 Товары</button>
+    <button data-tab="orders">🧾 Заказы</button>
+    <button data-tab="settings">⚙️ Настройки</button>
+  </div>
+
+  <!-- ОБЗОР -->
+  <section id="tab-dash">
+    <div class="grid" id="stats" style="margin-top:14px"></div>
+    <div class="card">
+      <h3>🆕 Новые заказы</h3>
+      <div class="hint" id="newOrders">Загрузка…</div>
+    </div>
+  </section>
+
+  <!-- ТОВАРЫ -->
+  <section id="tab-products" class="hidden">
+    <div class="card">
+      <h3 id="prodFormTitle">➕ Новый товар</h3>
+      <form id="productForm">
+        <div class="row2">
+          <div><label>Код товара (латиница, напр. zolo2)</label><input id="pCode" required placeholder="zolo2"></div>
+          <div><label>Название (показывается покупателю)</label><input id="pName" required placeholder="Zolo"></div>
+        </div>
+        <div class="row2">
+          <div><label>Куда класть товар</label>
+            <select id="pPlatform">
+              <option value="android">🤖 Android (в раздел читов Android)</option>
+              <option value="ios">🍎 iOS (в раздел читов iOS)</option>
+              <option value="gmail">✉️ Gmail (в главный каталог)</option>
+              <option value="cert">🍎 Сертификат (в главный каталог)</option>
+            </select></div>
+          <div><label>Показывать в боте</label>
+            <select id="pActive"><option value="1">✅ Да, товар активен</option><option value="0">🚫 Нет, скрыт</option></select></div>
+        </div>
+        <label>Описание товара</label>
+        <textarea id="pDesc" placeholder="Короткое описание для покупателя"></textarea>
+        <label>Цены — одна строка = один вариант: срок = цена</label>
+        <textarea id="pPrices" placeholder="7 дней = 170&#10;30 дней = 450" required></textarea>
+        <p class="hint">Пример выше. Для Gmail можно строку вида: 1 шт = 50</p>
+        <button type="submit">💾 Сохранить товар</button>
+        <button type="button" class="ghost" id="prodReset">Сбросить форму</button>
+      </form>
+    </div>
+    <div class="card"><h3>📦 Все товары</h3><div style="overflow-x:auto"><table>
+      <thead><tr><th>Товар</th><th>Код</th><th>Раздел</th><th>Цены</th><th>Статус</th><th>Действия</th></tr></thead>
+      <tbody id="prodList"></tbody></table></div></div>
+  </section>
+
+  <!-- ЗАКАЗЫ -->
+  <section id="tab-orders" class="hidden">
+    <div class="card">
+      <div class="row2">
+        <div><label>Фильтр по статусу</label>
+          <select id="orderFilter">
+            <option value="">Все заказы</option><option value="new">🆕 Новые</option>
+            <option value="paid">💰 Оплачены</option><option value="done">✅ Выданы</option><option value="cancelled">❌ Отменённые</option>
+          </select></div>
+        <div><label>Поиск (покупатель / товар)</label><input id="orderSearch" placeholder="Напиши @username или товар"></div>
+      </div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>#</th><th>Дата</th><th>Покупатель</th><th>Товар</th><th>Цена</th><th>Статус</th></tr></thead>
+        <tbody id="orderList"></tbody></table></div>
+      <p class="hint">Статус меняется выпадающим списком. При смене на «Оплачен/Выдан» бот напишет покупателю.</p>
+    </div>
+  </section>
+
+  <!-- НАСТРОЙКИ -->
+  <section id="tab-settings" class="hidden">
+    <div class="card">
+      <h3>⚙️ Настройки магазина</h3>
+      <form id="settingsForm">
+        <label>Текст оплаты (реквизиты) — покупатель видит после кнопки «Купить»</label>
+        <textarea id="sPayment" style="min-height:130px"></textarea>
+        <div class="row2">
+          <div><label>Ссылка на канал (https://t.me/...)</label><input id="sChannel"></div>
+          <div><label>Ссылка на отзывы</label><input id="sReviews"></div>
+        </div>
+        <div class="row2">
+          <div><label>Ссылка на тех-поддержку</label><input id="sSupport"></div>
+          <div><label>Ссылка покупки сертификата iOS (необязательно)</label><input id="sCert"></div>
+        </div>
+        <button type="submit">💾 Сохранить настройки</button>
+      </form>
+    </div>
+    <div class="card">
+      <h3>🔐 Сменить пароль админки</h3>
+      <form id="passForm">
+        <label>Текущий пароль</label><input type="password" id="oldPass" required>
+        <div class="row2">
+          <div><label>Новый пароль (минимум 6 символов)</label><input type="password" id="newPass" required></div>
+          <div><label>Повтори новый пароль</label><input type="password" id="newPass2" required></div>
+        </div>
+        <button type="submit">🔐 Сменить пароль</button>
+      </form>
+    </div>
+  </section>
+</div>
+<div id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function toast(msg){ const t=$('toast'); t.textContent=msg; t.style.display='block'; setTimeout(()=>t.style.display='none',3200); }
+async function api(path, opts={}){
+  const headers = Object.assign({'Content-Type':'application/json'}, opts.headers||{});
+  const tok = localStorage.getItem('zchat_admin_token'); if(tok) headers['X-Admin-Token']=tok;
+  const r = await fetch(path, Object.assign({credentials:'same-origin'}, opts, {headers}));
+  const data = await r.json().catch(()=>({}));
+  if(r.status===401 && path!=='/api/login'){ logout(false); throw new Error('Сессия закончилась, войди снова'); }
+  if(!r.ok) throw new Error(data.error||('Ошибка '+r.status));
+  return data;
+}
+function showApp(){ $('loginWrap').classList.add('hidden'); $('appWrap').classList.remove('hidden'); loadAll(); }
+function logout(reload=true){ localStorage.removeItem('zchat_admin_token'); $('appWrap').classList.add('hidden'); $('loginWrap').classList.remove('hidden'); if(reload) toast('Вы вышел из админки'); }
+$('logoutBtn').onclick = async ()=>{ try{ await api('/api/logout',{method:'POST',body:'{}'});}catch(e){} logout(); };
+
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active')); b.classList.add('active');
+  ['dash','products','orders','settings'].forEach(t=>$('tab-'+t).classList.toggle('hidden', t!==b.dataset.tab));
+});
+
+$('loginForm').onsubmit = async e=>{
+  e.preventDefault();
+  try{
+    const d = await api('/api/login',{method:'POST',body:JSON.stringify({password:$('password').value})});
+    if(d.token) localStorage.setItem('zchat_admin_token', d.token);
+    toast('С возвращением, админ! 👋'); showApp();
+  }catch(err){ toast(err.message); }
+};
+
+// ---------- данные ----------
+let PRODUCTS=[], ORDERS=[];
+const fmtDate = s => { try{ return new Date(s).toLocaleString('ru-RU'); }catch(e){ return s||''; } };
+async function loadAll(){ await Promise.all([loadStats(), loadProducts(), loadOrders(), loadSettings()]); }
+async function loadStats(){
+  const s = await api('/api/stats');
+  $('stats').innerHTML = [
+    ['🧾 Заказов всего', s.orders_total], ['🆕 Новых', s.orders_new],
+    ['💰 Выручка, ₽', s.revenue], ['📦 Товаров', s.products], ['👤 Пользователей', s.users]
+  ].map(([t,v])=>`<div class="stat"><b>${v}</b><span>${t}</span></div>`).join('');
+}
+async function loadProducts(){
+  PRODUCTS = await api('/api/products');
+  $('prodList').innerHTML = PRODUCTS.length ? PRODUCTS.map(p=>`<tr>
+    <td><b>${esc(p.name)}</b><br><span class="hint">${esc(p.description||'')}</span></td>
+    <td><code>${esc(p.code)}</code></td><td><span class="badge">${esc(p.platform_label||p.platform)}</span></td>
+    <td>${Object.entries(p.prices).map(([k,v])=>`${esc(k)} — ${v} ₽`).join('<br>')}</td>
+    <td class="${p.active?'on':'off'}">${p.active?'✅ Активен':'🚫 Скрыт'}</td>
+    <td style="white-space:nowrap">
+      <button class="small ghost" onclick="editProduct('${esc(p.code)}')">✏️ Ред.</button>
+      <button class="small ghost" onclick="toggleProduct('${esc(p.code)}',${p.active?0:1})">${p.active?'🚫 Скрыть':'✅ Показать'}</button>
+      <button class="small danger" onclick="delProduct('${esc(p.code)}')">🗑</button>
+    </td></tr>`).join('') : '<tr><td colspan="6">Товаров пока нет — добавь первый выше 👆</td></tr>';
+}
+async function loadOrders(){
+  const st = $('orderFilter').value;
+  ORDERS = await api('/api/orders' + (st ? '?status='+encodeURIComponent(st) : ''));
+  renderOrders();
+  const fresh = ORDERS.filter(o=>(o.status||'new')==='new');
+  $('newOrders').innerHTML = fresh.length ? fresh.slice(0,8).map(o=>`• #${o.id} ${esc(o.product)} (${esc(o.period)}) — <b>${o.price} ₽</b> от @${esc(o.username||o.user_id)}`).join('<br>') : 'Новых заказов нет 🎉';
+}
+function renderOrders(){
+  const q = ($('orderSearch').value||'').toLowerCase();
+  const rows = ORDERS.filter(o=>!q || ((o.username||'')+' '+(o.product||'')).toLowerCase().includes(q));
+  const opts = s => ['new','paid','done','cancelled'].map(v=>`<option value="${v}" ${v===s?'selected':''}>${{new:'🆕 Новый',paid:'💰 Оплачен',done:'✅ Выдан',cancelled:'❌ Отменён'}[v]}</option>`).join('');
+  $('orderList').innerHTML = rows.length ? rows.map(o=>`<tr>
+    <td>#${o.id}</td><td>${fmtDate(o.created)}</td><td>@${esc(o.username||o.user_id)}<br><span class="hint">id ${o.user_id}</span></td>
+    <td><b>${esc(o.product)}</b><br><span class="hint">${esc(o.period)}</span></td><td><b>${o.price} ₽</b></td>
+    <td><select style="margin:0;width:auto" onchange="setStatus(${o.id}, this.value)">${opts(o.status||'new')}</select></td></tr>`).join('')
+    : '<tr><td colspan="6">Заказов нет</td></tr>';
+}
+$('orderFilter').onchange = loadOrders; $('orderSearch').oninput = renderOrders;
+window.setStatus = async (id,status)=>{
+  try{ await api('/api/orders/status',{method:'POST',body:JSON.stringify({id,status})}); toast('Статус заказа #'+id+' обновлён ✅'); loadStats(); loadOrders(); }
+  catch(e){ toast(e.message); }
+};
+async function loadSettings(){
+  const s = await api('/api/settings');
+  $('sPayment').value=s.payment_text||''; $('sChannel').value=s.channel_url||'';
+  $('sReviews').value=s.reviews_url||''; $('sSupport').value=s.support_url||''; $('sCert').value=s.cert_url||'';
+  $('sTextAndroid').value=s.text_android||''; $('sTextIos').value=s.text_ios||'';
+}
+$('settingsForm').onsubmit = async e=>{
+  e.preventDefault();
+  try{
+    await api('/api/settings',{method:'POST',body:JSON.stringify({
+      payment_text:$('sPayment').value, channel_url:$('sChannel').value.trim(),
+      reviews_url:$('sReviews').value.trim(), support_url:$('sSupport').value.trim(), cert_url:$('sCert').value.trim()})});
+    toast('Настройки сохранены 💾 Они уже работают в боте');
+  }catch(err){ toast(err.message); }
+};
+$('passForm').onsubmit = async e=>{
+  e.preventDefault();
+  if($('newPass').value !== $('newPass2').value) return toast('Новые пароли не совпадают');
+  try{
+    await api('/api/change-password',{method:'POST',body:JSON.stringify({old:$('oldPass').value,new:$('newPass').value})});
+    toast('Пароль изменён 🔐 Запомни его!'); e.target.reset();
+  }catch(err){ toast(err.message); }
+};
+
+// ---------- товары: CRUD ----------
+function resetProductForm(){ $('productForm').reset(); $('pCode').disabled=false; $('prodFormTitle').textContent='➕ Новый товар'; }
+$('prodReset').onclick = resetProductForm;
+window.editProduct = code=>{
+  const p = PRODUCTS.find(x=>x.code===code); if(!p) return;
+  $('pCode').value=p.code; $('pCode').disabled=true; $('pName').value=p.name;
+  $('pPlatform').value=p.platform; $('pActive').value=p.active?'1':'0'; $('pDesc').value=p.description||'';
+  $('pPrices').value = Object.entries(p.prices).map(([k,v])=>`${k} = ${v}`).join('\n');
+  $('prodFormTitle').textContent='✏️ Редактировать: '+p.name;
+  window.scrollTo({top:0,behavior:'smooth'});
+};
+window.toggleProduct = async (code,active)=>{
+  try{ await api('/api/products/toggle',{method:'POST',body:JSON.stringify({code,active:!!active})}); toast('Товар обновлён ✅'); loadProducts(); loadStats(); }
+  catch(e){ toast(e.message); }
+};
+window.delProduct = async code=>{
+  if(!confirm('Удалить товар '+code+' без возврата?')) return;
+  try{ await api('/api/products?code='+encodeURIComponent(code),{method:'DELETE'}); toast('Товар удалён 🗑'); resetProductForm(); loadProducts(); loadStats(); }
+  catch(e){ toast(e.message); }
+};
+$('productForm').onsubmit = async e=>{
+  e.preventDefault();
+  const prices={};
+  for(const line of $('pPrices').value.split('\n')){
+    const m = line.split(/[=:=]/); if(m.length<2) continue;
+    const name=m[0].trim(), price=parseInt(m.slice(1).join('=').replace(/[^\d]/g,''));
+    if(name && price>0) prices[name]=price;
+  }
+  if(!Object.keys(prices).length) return toast('Впиши цены: строка = срок = цена');
+  try{
+    await api('/api/products',{method:'POST',body:JSON.stringify({
+      code:$('pCode').value.trim(), name:$('pName').value.trim(), platform:$('pPlatform').value,
+      description:$('pDesc').value, prices, active:$('pActive').value==='1'})});
+    toast('Товар сохранён 💾 Бот уже его показывает'); resetProductForm(); loadProducts(); loadStats();
+  }catch(err){ toast(err.message); }
+};
+
+// автологин, если сессия ещё жива
+(async()=>{ try{ const d=await api('/api/me'); if(d.auth) showApp(); }catch(e){} })();
+</script>
+</body>
+</html>
