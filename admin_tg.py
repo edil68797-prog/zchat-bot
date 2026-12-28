@@ -142,25 +142,32 @@ def orders_text():
 
 def order_kb(o):
     oid = o["id"]
-    return InlineKeyboardMarkup([
+    rows = [
         [InlineKeyboardButton("🆕 Новый", callback_data=f"aorder_status|{oid}|new"),
          InlineKeyboardButton("💰 Оплачен", callback_data=f"aorder_status|{oid}|paid")],
         [InlineKeyboardButton("✅ Выдан", callback_data=f"aorder_status|{oid}|done"),
          InlineKeyboardButton("❌ Отменён", callback_data=f"aorder_status|{oid}|cancelled")],
-        [InlineKeyboardButton(f"📤 Отправить файл @{o.get('username') or o.get('user_id')}"[:42], callback_data=f"aorder_sendfile|{oid}")],
-        [InlineKeyboardButton("↩ К заказам", callback_data="adm_orders")],
-    ])
+    ]
+    if order_proofs(o):
+        rows.append([InlineKeyboardButton("👁 Посмотреть чек перевода", callback_data=f"aorder_proof|{oid}")])
+    rows.append([InlineKeyboardButton(f"📤 Отправить файл @{o.get('username') or o.get('user_id')}"[:42], callback_data=f"aorder_sendfile|{oid}")])
+    rows.append([InlineKeyboardButton("↩ К заказам", callback_data="adm_orders")])
+    return InlineKeyboardMarkup(rows)
 
 def order_text(o):
     p = store.get_product_by_name(o.get("product", ""))
     file_line = (f"📎 Файл товара: <b>{_esc(p.get('file_name') or 'прикреплён')}</b> ✅"
                  if p and p.get("file_id") else "📎 Файл товара: <b>нет</b> (прикрепи в 📦 Товары → товар → 📎)")
+    _proofs = order_proofs(o)
+    _verdict = f" • {_esc(o.get('proof_verdict') or '')} ({o.get('proof_score') or 0}/100)" if o.get("proof_verdict") else ""
+    proof_line = (f"🧾 Документ чека: <b>✅ есть ({len(_proofs)} файл.)</b>{_verdict} — сверь документ и деньги, затем «👁 Посмотреть чек»"
+                  if _proofs else "🧾 Документ чека: <b>нет</b>")
     return (f"🧾 <b>Заказ #{o['id']}</b>\n\n"
             f"Покупатель: @{_esc(o['username'] or o['user_id'])} (id {o['user_id']})\n"
             f"Товар: <b>{_esc(o['product'])}</b> ({_esc(o['period'])})\n"
             f"Цена: <b>{o['price']} ₽</b>\nДата: {_esc(o.get('created'))}\n"
-            f"Статус: {store.STATUS_LABELS.get(o.get('status') or 'new','')}\n{file_line}\n\n"
-            f"Сменить статус 👇 или отправь файл кнопкой ниже (при «Выдан» файл уйдёт сам)")
+            f"Статус: {store.STATUS_LABELS.get(o.get('status') or 'new','')}\n{proof_line}\n{file_line}\n\n"
+            f"Порядок: 👁 чек → 💰 Оплачен → 📤 файл покупателю")
 
 SETTING_LABELS = {
     "payment_text": "💳 Реквизиты оплаты", "channel_url": "📣 Ссылка на канал",
@@ -322,10 +329,41 @@ async def send_order_file(bot_obj, order):
     except Exception:
         return False
 
-async def _notify(ctx, order):
-    if not order or (order.get("status") or "") not in ("paid", "done"): return
+def order_proofs(order):
+    """Список чеков заказа: [{'file_id','type','name'}, ...]"""
+    import json as _json
     try:
-        if order["status"] == "paid":
+        files = _json.loads(order.get("proof_files_json") or "[]")
+        if files: return files
+    except Exception: pass
+    if order.get("proof_file_id"):
+        return [{"file_id": order["proof_file_id"], "type": order.get("proof_type") or "photo", "name": order.get("proof_name") or "чек"}]
+    return []
+
+async def send_proof_files(bot_obj, chat_id, order):
+    """Отправляет копии чеков в указанный чат (админу для проверки)."""
+    files = order_proofs(order)
+    sent = 0
+    for i, pf in enumerate(files[:5]):
+        _v = f" • {order.get('proof_verdict') or ''} ({order.get('proof_score') or 0}/100)" if order.get("proof_verdict") else ""
+        cap = f"🧾 ДОКУМЕНТ к заказу #{order.get('id')} — {pf.get('name','файл')} ({i+1}/{len(files)}){_v}"
+        try:
+            if pf.get("type") == "photo":
+                await bot_obj.send_photo(chat_id, photo=pf["file_id"], caption=cap)
+            else:
+                await bot_obj.send_document(chat_id, document=pf["file_id"], caption=cap)
+            sent += 1
+        except Exception: pass
+    return sent
+
+async def _notify(ctx, order):
+    if not order or (order.get("status") or "") not in ("paid", "done", "cancelled"): return
+    try:
+        if order["status"] == "cancelled":
+            await ctx.bot.send_message(order["user_id"],
+                "❌ Платёж по заказу <b>#%s</b> не подтверждён. Если ты оплатил — напиши в поддержку и пришли чек ещё раз." % order["id"],
+                parse_mode=ParseMode.HTML)
+        elif order["status"] == "paid":
             await ctx.bot.send_message(order["user_id"],
                 "💰 Оплата по заказу <b>#%s</b> подтверждена! Товар скоро будет выдан." % order["id"],
                 parse_mode=ParseMode.HTML)
@@ -509,6 +547,15 @@ async def route(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         o = next((x for x in store.list_orders(limit=500) if x["id"] == oid), None)
         if not o: await q.answer("Заказ не найден", show_alert=True); return _set(ctx, ORDERS)
         await _edit(q, order_text(o), order_kb(o)); return _set(ctx, ORDER_VIEW)
+    if parts[0] == "aorder_proof" and len(parts) == 2:
+        try: oid = int(parts[1])
+        except Exception: return _set(ctx, ORDER_VIEW)
+        order = next((x for x in store.list_orders(limit=500) if x["id"] == oid), None)
+        if not order: return _set(ctx, ORDERS)
+        sent = await send_proof_files(ctx.bot, q.message.chat.id, order)
+        if sent: await q.answer(f"🧾 Чеков отправлено: {sent}")
+        else: await q.answer("⚠️ У этого заказа чека нет", show_alert=True)
+        return _set(ctx, ORDER_VIEW)
     if parts[0] == "aorder_status" and len(parts) == 3:
         try: oid = int(parts[1])
         except Exception: return _set(ctx, ORDER_VIEW)

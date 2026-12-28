@@ -201,7 +201,7 @@ async function loadStats(){
 async function loadProducts(){
   PRODUCTS = await api('/api/products');
   $('prodList').innerHTML = PRODUCTS.length ? PRODUCTS.map(p=>`<tr>
-    <td><b>${esc(p.name)}</b><br><span class="hint">${esc(p.description||'')}</span></td>
+    <td><b>${esc(p.name)}</b><br><span class="hint">${esc(p.description||'')}</span>${p.file_id?`<br><span class="badge">📎 ${esc(p.file_name||'файл прикреплён')}</span>`:''}</td>
     <td><code>${esc(p.code)}</code></td><td><span class="badge">${esc(p.platform_label||p.platform)}</span></td>
     <td>${Object.entries(p.prices).map(([k,v])=>`${esc(k)} — ${v} ₽`).join('<br>')}</td>
     <td class="${p.active?'on':'off'}">${p.active?'✅ Активен':'🚫 Скрыт'}</td>
@@ -224,7 +224,7 @@ function renderOrders(){
   const opts = s => ['new','paid','done','cancelled'].map(v=>`<option value="${v}" ${v===s?'selected':''}>${{new:'🆕 Новый',paid:'💰 Оплачен',done:'✅ Выдан',cancelled:'❌ Отменён'}[v]}</option>`).join('');
   $('orderList').innerHTML = rows.length ? rows.map(o=>`<tr>
     <td>#${o.id}</td><td>${fmtDate(o.created)}</td><td>@${esc(o.username||o.user_id)}<br><span class="hint">id ${o.user_id}</span></td>
-    <td><b>${esc(o.product)}</b><br><span class="hint">${esc(o.period)}</span></td><td><b>${o.price} ₽</b></td>
+    <td><b>${esc(o.product)}</b><br><span class="hint">${esc(o.period)}</span>${o.proof_file_id?`<br><span class="badge">🧾 ${esc(o.proof_verdict||'чек есть')}</span>`:''}</td><td><b>${o.price} ₽</b></td>
     <td><select style="margin:0;width:auto" onchange="setStatus(${o.id}, this.value)">${opts(o.status||'new')}</select></td></tr>`).join('')
     : '<tr><td colspan="6">Заказов нет</td></tr>';
 }

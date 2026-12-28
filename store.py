@@ -30,7 +30,9 @@ def init_db():
     c.execute("CREATE TABLE IF NOT EXISTS users(user_id INTEGER PRIMARY KEY, username TEXT, first_seen TEXT)")
     c.execute("""CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER, username TEXT, product TEXT, period TEXT, price INTEGER, created TEXT,
-        status TEXT DEFAULT 'new', product_code TEXT)""")
+        status TEXT DEFAULT 'new', product_code TEXT,
+        proof_file_id TEXT, proof_type TEXT, proof_name TEXT, proof_files_json TEXT,
+        proof_verdict TEXT, proof_score INTEGER, proof_details TEXT)""")
     c.execute("""CREATE TABLE IF NOT EXISTS products(code TEXT PRIMARY KEY, name TEXT, platform TEXT,
         description TEXT, prices_json TEXT, active INTEGER DEFAULT 1, sort_order INTEGER DEFAULT 0,
         file_id TEXT, file_type TEXT, file_name TEXT)""")
@@ -41,6 +43,11 @@ def init_db():
         c.execute("ALTER TABLE orders ADD COLUMN status TEXT DEFAULT 'new'")
     if "product_code" not in cols:
         c.execute("ALTER TABLE orders ADD COLUMN product_code TEXT")
+    for col in ("proof_file_id", "proof_type", "proof_name", "proof_files_json", "proof_verdict", "proof_details"):
+        if col not in cols:
+            c.execute(f"ALTER TABLE orders ADD COLUMN {col} TEXT")
+    if "proof_score" not in cols:
+        c.execute("ALTER TABLE orders ADD COLUMN proof_score INTEGER")
     # миграция: файл товара (file_id из Telegram, куда бот шлёт софт покупателю)
     pcols = [r[1] for r in c.execute("PRAGMA table_info(products)").fetchall()]
     for col in ("file_id", "file_type", "file_name"):
@@ -76,11 +83,20 @@ def save_user(u):
               (u.id, u.username or "", datetime.now().isoformat(timespec="seconds")))
     c.commit(); c.close()
 
-def save_order(u, product, period, price, code=None):
+def save_order(u, product, period, price, code=None, proof_files=None, proof_analysis=None):
+    proof_files = proof_files or []
+    first = proof_files[0] if proof_files else {}
+    pa = proof_analysis or {}
     c = _conn()
-    cur = c.execute("INSERT INTO orders(user_id,username,product,period,price,created,status,product_code) VALUES(?,?,?,?,?,?, 'new', ?)",
+    cur = c.execute("""INSERT INTO orders(user_id,username,product,period,price,created,status,product_code,
+        proof_file_id,proof_type,proof_name,proof_files_json,proof_verdict,proof_score,proof_details)
+        VALUES(?,?,?,?,?,?, 'new', ?,?,?,?,?,?,?,?)""",
                     (u.id, u.username or "", product, period, price,
-                     datetime.now().isoformat(timespec="seconds"), code or ""))
+                     datetime.now().isoformat(timespec="seconds"), code or "",
+                     first.get("file_id", ""), first.get("type", ""), first.get("name", ""),
+                     json.dumps(proof_files, ensure_ascii=False) if proof_files else "",
+                     pa.get("label", ""), int(pa.get("score", 0) or 0),
+                     json.dumps(pa, ensure_ascii=False) if pa else ""))
     oid = cur.lastrowid; c.commit(); c.close()
     return oid
 

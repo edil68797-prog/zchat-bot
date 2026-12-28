@@ -6,7 +6,7 @@ Z CHAT — Telegram магазин-бот + веб-админка с парол�
 без перезапуска и без правки кода.
 Запуск:  python bot.py     (BOT_TOKEN, ADMIN_ID, ADMIN_PASSWORD — переменные окружения)
 """
-import asyncio, logging, os, threading
+import asyncio, logging, os, threading, time
 from telegram import (
     InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
     ReplyKeyboardMarkup, InputMediaPhoto, Update,
@@ -16,7 +16,7 @@ from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler,
     ContextTypes, MessageHandler, filters,
 )
-import config, store
+import config, store, doccheck
 import admin_web, admin_tg
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -145,6 +145,7 @@ async def show_ios(target):
 
 # ---------- обычные команды ----------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data.pop("pending_proof", None)
     store.save_user(update.effective_user)
     await show_catalog(update.effective_message, prefix=config.START_TEXT)
     await update.effective_message.reply_text("Меню внизу 👇", reply_markup=main_reply_kb())
@@ -228,6 +229,73 @@ async def _notify_customer(ctx, order):
     try: await ctx.bot.send_message(order["user_id"], text, parse_mode=ParseMode.HTML)
     except Exception: pass
 
+# ---------- приём чека оплаты (скрин перевода / документ) ----------
+def _pending_proof(ctx):
+    pend = ctx.user_data.get("pending_proof")
+    if not pend: return None
+    if time.time() - pend.get("created", 0) > 900:  # 15 минут на отправку чека
+        ctx.user_data.pop("pending_proof", None)
+        return None
+    return pend
+
+async def proof_media_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Покупатель обязан прислать именно ДОКУМЕНТ. Бот проверяет его и пишет вердикт."""
+    pend = _pending_proof(ctx)
+    if not pend: return  # не в режиме чека — игнорируем медиа
+    msg = update.effective_message
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Документ отправлен — на проверку", callback_data="proof_done")],
+        [InlineKeyboardButton("❌ Отмена", callback_data="proof_cancel")],
+    ])
+    if getattr(msg, "photo", None):
+        await msg.reply_text(
+            "❌ Это фото, а нужен <b>именно документ</b>.\n"
+            "Отправь чек ещё раз кнопкой 📎 → «Файл» (PDF или картинка как файл), а не из галереи.",
+            parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+    if not getattr(msg, "document", None): return
+    doc = msg.document
+    pf = {"file_id": doc.file_id, "type": "document", "name": doc.file_name or "чек-документ"}
+    try:
+        tg_file = await ctx.bot.get_file(doc.file_id)
+        data = bytes(await tg_file.download_as_bytearray())
+    except Exception:
+        await msg.reply_text("⚠️ Не смог прочитать файл. Отправь документ ещё раз кнопкой 📎 → «Файл».", parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+    import doccheck as _dc
+    analysis = _dc.analyze_document(data, pf["name"], getattr(doc, "mime_type", "") or "")
+    if not analysis.get("valid_format"):
+        reasons = "; ".join(analysis.get("reasons") or ["неподходящий файл"])
+        await msg.reply_text(
+            f"❌ <b>Этот файл не похож на платёжный документ.</b>\n{reasons}\n\n"
+            f"Нужен чек/квитанция именно <b>документом</b> (PDF или JPG/PNG файл из банка). Пришли правильный документ.",
+            parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+    pend["files"] = [pf]
+    pend["analysis"] = analysis
+    reasons = "; ".join(analysis.get("reasons") or [])
+    await msg.reply_text(
+        f"✅ <b>Документ принят: {pf['name']}</b>\n"
+        f"🔍 Проверка бота: <b>{analysis.get('label','')}</b> ({analysis.get('score',0)}/100)\n"
+        f"{reasons}\n\n"
+        f"Нажми «✅ Документ отправлен» — документ уйдёт админу с этой проверкой. "
+        f"Админ сверит поступление денег и только потом отправит файл товара.",
+        parse_mode=ParseMode.HTML, reply_markup=kb)
+
+async def proof_text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    pend = _pending_proof(ctx)
+    if not pend:
+        await reply_buttons(update, ctx); return
+    text = (update.effective_message.text or "").strip()
+    if any(k in text for k in ("Каталог", "Профиль", "Наш канал", "Отзывы", "Тех-поддержка")):
+        ctx.user_data.pop("pending_proof", None)
+        await reply_buttons(update, ctx); return
+    await update.effective_message.reply_text(
+        "🧾 Жду именно <b>документ</b>: чек/квитанцию кнопкой 📎 → «Файл» (PDF или JPG/PNG как файл).\n"
+        "Фото из галереи не подходит. Затем нажми «✅ Документ отправлен».\n"
+        "Или нажми «❌ Отмена» / внизу «Каталог».",
+        parse_mode=ParseMode.HTML)
+
 # ---------- кнопки нижнего меню ----------
 async def reply_buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     text = update.effective_message.text or ""
@@ -264,6 +332,9 @@ async def callbacks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
     data = q.data or ""
     store.save_user(u)
+    # любая кнопка магазина (кроме самого чека) отменяет ожидание чека
+    if data != "proof_done" and not data.startswith("paid|") and not data.startswith("adm_") and not data.startswith("aprod_") and not data.startswith("aorder_") and not data.startswith("aplatform|") and not data.startswith("aset_") and not data.startswith("abanner_"):
+        ctx.user_data.pop("pending_proof", None)
 
     # легаси-кнопки админки: работают только после входа по паролю через /admin
     if data.startswith("adm_"):
@@ -322,42 +393,86 @@ async def callbacks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not p or not p["active"] or period not in p["prices"]: return
         price = p["prices"][period]
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ Я оплатил", callback_data=f"paid|{code}|{period}")],
+            [InlineKeyboardButton("✅ Я оплатил — отправить чек", callback_data=f"paid|{code}|{period}")],
             [InlineKeyboardButton("↩ Назад", callback_data=f"prod_{code}")],
         ])
         payment = store.get_setting("payment_text") or config.PAYMENT_TEXT
         await show_photo(q, "catalog.jpg",
                          f"🛒 <b>{p['name']}</b> — {period}: <b>{price} ₽</b>\n\n{payment}", kb)
     elif data.startswith("paid|"):
+        # НЕ создаём заказ сразу: сначала покупатель обязан прислать чек (скрин/документ)
         try: _, code, period = data.split("|", 2)
         except ValueError: return
         p = store.get_product(code)
-        if not p: return
-        price = p["prices"].get(period, 0)
-        oid = store.save_order(u, p["name"], period, price, code=code)
+        if not p or not p["active"] or period not in p["prices"]: return
+        price = p["prices"][period]
+        ctx.user_data["pending_proof"] = {"code": code, "period": period, "price": price, "files": [], "created": time.time()}
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Документ отправлен — на проверку", callback_data="proof_done")],
+            [InlineKeyboardButton("❌ Отмена", callback_data="proof_cancel")],
+        ])
+        await show_photo(q, "catalog.jpg",
+            f"🧾 <b>Проверка оплаты по документу</b>\n\n{p['name']} ({period}) — <b>{price} ₽</b>\n\n"
+            f"Оплати по реквизитам выше, затем отправь сюда следующим сообщением "
+            f"<b>именно документ файлом</b> (кнопка 📎 → «Файл»): чек/квитанцию из банка в PDF "
+            f"или картинку-чека как файл (JPG/PNG).\n\n"
+            f"⚠️ Фото из галереи не принимается — нужен именно <b>документ</b>.\n"
+            f"Бот проверит документ и отправит его админу с вердиктом. Когда отправил — нажми «✅ Документ отправлен».\n"
+            f"Файл товара придёт только после того, как админ проверит поступление денег.",
+            kb)
+    elif data == "proof_cancel":
+        ctx.user_data.pop("pending_proof", None)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("↩ В каталог", callback_data="back_main")]])
+        try: await q.edit_message_text("❌ Отправка чека отменена. Заказ не создан.", reply_markup=kb)
+        except Exception: await q.message.reply_text("❌ Отправка чека отменена. Заказ не создан.", reply_markup=kb)
+    elif data == "proof_done":
+        pend = ctx.user_data.get("pending_proof") or {}
+        files = pend.get("files") or []
+        if not files:
+            await q.answer("⚠️ Сначала отправь именно ДОКУМЕНТ-чек файлом (📎 «Файл») сообщением выше", show_alert=True); return
+        code, period, price = pend.get("code"), pend.get("period"), pend.get("price", 0)
+        p = store.get_product(code or "")
+        analysis = pend.get("analysis") or {}
+        ctx.user_data.pop("pending_proof", None)
+        if not p:
+            await q.answer("Товар не найден", show_alert=True); return
+        oid = store.save_order(u, p["name"], period, price, code=code, proof_files=files, proof_analysis=analysis)
         if config.ADMIN_ID:
             try:
+                _reasons = "; ".join(analysis.get("reasons") or [])[:350]
                 await ctx.bot.send_message(config.ADMIN_ID,
-                    f"🧾 <b>Новый заказ #{oid}</b>\n@{u.username or u.id} (id {u.id})\n"
-                    f"Товар: {p['name']} ({period}) — {price} ₽\nПроверь оплату, выдай товар и поменяй статус в /admin",
+                    f"🧾 <b>Новый заказ #{oid} — документ на проверку!</b>\n@{u.username or u.id} (id {u.id})\n"
+                    f"Товар: {p['name']} ({period}) — {price} ₽\n"
+                    f"🔍 Проверка бота: <b>{analysis.get('label','')}</b> ({analysis.get('score',0)}/100)\n"
+                    f"{_reasons}\n\n"
+                    f"Документ ниже 👇 Сверь сумму/карту и поступление денег в банке. Дальше в /admin по этому заказу: 💰 Оплачен → 📤 отправить файл покупателю",
                     parse_mode=ParseMode.HTML)
+                for i, pf in enumerate(files[:5]):
+                    _cap = f"🧾 ДОКУМЕНТ к заказу #{oid} ({p['name']}, {price} ₽) — {analysis.get('label','')}"
+                    if pf.get("type") == "photo":
+                        await ctx.bot.send_photo(config.ADMIN_ID, photo=pf["file_id"], caption=_cap)
+                    else:
+                        await ctx.bot.send_document(config.ADMIN_ID, document=pf["file_id"], caption=_cap)
             except Exception as e:
-                log.warning("Не удалось уведомить админа: %s", e)
+                log.warning("Не удалось уведомить админа/отправить документ: %s", e)
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("↩ В каталог", callback_data="back_main")]])
-        try:
-            await q.edit_message_caption(
-                caption=f"✅ Заказ <b>#{oid}</b> принят!\n{p['name']} ({period}) — {price} ₽\n\n"
-                        "Админ проверит оплату и пришлёт товар. Статус обновится в профиле.",
-                parse_mode=ParseMode.HTML, reply_markup=kb)
+        _txt = (f"✅ <b>Документ по заказу #{oid} отправлен админу на проверку!</b>\n{p['name']} ({period}) — {price} ₽\n"
+                f"🔍 Предварительно: {analysis.get('label','')} ({analysis.get('score',0)}/100)\n\n"
+                "Админ сверит документ и поступление денег. Файл товара придёт только после подтверждения оплаты. Статус — в профиле.")
+        try: await q.edit_message_text(_txt, parse_mode=ParseMode.HTML, reply_markup=kb)
         except Exception:
-            await q.message.reply_text("✅ Заказ принят! Админ скоро выдаст товар.", reply_markup=kb)
+            try: await q.edit_message_caption(caption=_txt, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception: await q.message.reply_text("✅ Чек отправлен на проверку! Файл придёт после подтверждения оплаты.", reply_markup=kb)
 
 # ---------- уведомления из веб-админки ----------
 _LOOP = {}
 
 async def _send_status(order):
-    if (order.get("status") or "") not in ("paid", "done"): return
+    if (order.get("status") or "") not in ("paid", "done", "cancelled"): return
     try:
+        if order["status"] == "cancelled":
+            text = "❌ Платёж по заказу <b>#%s</b> не подтверждён. Если ты оплатил — напиши в поддержку и пришли чек ещё раз." % order["id"]
+            await _LOOP["bot"].send_message(order["user_id"], text, parse_mode=ParseMode.HTML); return
         if order["status"] == "done":
             # выдача: сначала прикреплённый файл товара, если есть
             if await admin_tg.send_order_file(_LOOP["bot"], order):
@@ -395,7 +510,8 @@ def main():
     app.add_handler(admin_tg.conversation())
     app.add_handler(CommandHandler("adminlogout", admin_tg.logout_cmd))
     app.add_handler(CallbackQueryHandler(callbacks))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply_buttons))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, proof_media_handler))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, proof_text_handler))  # внутри: без чека -> reply_buttons
     log.info("Z CHAT bot + админка запущены. ADMIN_ID=%s", config.ADMIN_ID or "не задан")
     app.run_polling(drop_pending_updates=True)
 
