@@ -6,7 +6,7 @@
 Пароль тот же, что и у веб-админки (store.set_password / ADMIN_PASSWORD / стартовый admin123).
 Выход: кнопка «🔒 Выйти», /adminlogout или /cancel. Отмена ввода: /cancel.
 """
-import html, os, re, time
+import asyncio, html, json, os, re, time
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
@@ -20,7 +20,7 @@ store.init_db()
 # состояния диалога
 (PW, MENU, PROD_LIST, PROD_FIELD, ADD_CODE, ADD_NAME, ADD_PLATFORM, ADD_DESC,
  ADD_PRICES, EDIT_FIELD, EDIT_PRICES, ORDERS, ORDER_VIEW, SETTINGS,
- SETTING_INPUT, CHANGE_PASS, FILE_INPUT, BANNER_INPUT) = range(18)
+ SETTING_INPUT, CHANGE_PASS, FILE_INPUT, BANNER_INPUT, QR_INPUT) = range(19)
 
 SESSION_TTL = 3600          # час после ввода пароля
 LOCK_TTL = 300              # блокировка после 3 неверных попыток
@@ -64,21 +64,28 @@ def parse_prices(text):
 
 # ---------- клавиатуры и тексты ----------
 def menu_kb():
+    _open = store.open_tickets_count()
+    _sup_label = f"🎧 Поддержка ({_open})" if _open else "🎧 Поддержка"
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📦 Товары", callback_data="adm_products"),
          InlineKeyboardButton("🧾 Заказы", callback_data="adm_orders")],
-        [InlineKeyboardButton("⚙️ Настройки магазина", callback_data="adm_settings"),
+        [InlineKeyboardButton(_sup_label, callback_data="adm_support"),
+         InlineKeyboardButton("📣 Рассылка", callback_data="adm_broadcast")],
+        [InlineKeyboardButton("🏷 Промокоды", callback_data="adm_promos"),
          InlineKeyboardButton("🖼 Баннеры", callback_data="adm_banners")],
-        [InlineKeyboardButton("📊 Статистика", callback_data="adm_stats"),
-         InlineKeyboardButton("🔐 Пароль", callback_data="adm_changepass")],
-        [InlineKeyboardButton("🔒 Выйти из админки", callback_data="adm_logout")],
+        [InlineKeyboardButton("⚙️ Настройки магазина", callback_data="adm_settings"),
+         InlineKeyboardButton("📊 Статистика", callback_data="adm_stats")],
+        [InlineKeyboardButton("🔐 Пароль", callback_data="adm_changepass"),
+         InlineKeyboardButton("🔒 Выйти", callback_data="adm_logout")],
     ])
 
 def menu_text():
     s = store.stats()
+    _open = store.open_tickets_count()
+    _sup_line = f"\n🎧 Открытых обращений поддержки: <b>{_open}</b>" if _open else ""
     return (f"🛠 <b>Админ панель Z CHAT</b>\n\n"
             f"🧾 Заказов: <b>{s['orders_total']}</b> (новых: {s['orders_new']})\n"
-            f"💰 Выручка: <b>{s['revenue']} ₽</b>\n📦 Товаров: <b>{s['products']}</b>\n👤 Пользователей: <b>{s['users']}</b>\n\n"
+            f"💰 Выручка: <b>{s['revenue']} ₽</b>\n📦 Товаров: <b>{s['products']}</b>\n👤 Пользователей: <b>{s['users']}</b>{_sup_line}\n\n"
             f"Выбери, что делать 👇")
 
 def products_kb():
@@ -130,6 +137,7 @@ def orders_kb():
         f"#{o['id']} {o['product'][:18]} — {store.STATUS_LABELS.get(o.get('status') or 'new','')}"[:44],
         callback_data=f"aorder_view|{o['id']}"),
         InlineKeyboardButton("📤 Файл", callback_data=f"aorder_sendfile|{o['id']}")] for o in store.list_orders(limit=15)]
+    rows.append([InlineKeyboardButton("🧹 Убрать чеки у выданных заказов", callback_data="adm_clearproofs")])
     rows.append([InlineKeyboardButton("↩ В админку", callback_data="adm_menu")])
     return InlineKeyboardMarkup(rows)
 
@@ -149,7 +157,10 @@ def order_kb(o):
          InlineKeyboardButton("❌ Отменён", callback_data=f"aorder_status|{oid}|cancelled")],
     ]
     if order_proofs(o):
-        rows.append([InlineKeyboardButton("👁 Посмотреть чек перевода", callback_data=f"aorder_proof|{oid}")])
+        rows.append([InlineKeyboardButton("👁 Посмотреть чек", callback_data=f"aorder_proof|{oid}"),
+                     InlineKeyboardButton("🗑 Удалить чек", callback_data=f"aorder_delproof|{oid}")])
+        if (o.get("status") or "new") in ("new", "cancelled"):
+            rows.append([InlineKeyboardButton("📩 Запросить правильный чек", callback_data=f"aorder_reqproof|{oid}")])
     rows.append([InlineKeyboardButton(f"📤 Отправить файл @{o.get('username') or o.get('user_id')}"[:42], callback_data=f"aorder_sendfile|{oid}")])
     rows.append([InlineKeyboardButton("↩ К заказам", callback_data="adm_orders")])
     return InlineKeyboardMarkup(rows)
@@ -162,12 +173,111 @@ def order_text(o):
     _verdict = f" • {_esc(o.get('proof_verdict') or '')} ({o.get('proof_score') or 0}/100)" if o.get("proof_verdict") else ""
     proof_line = (f"🧾 Документ чека: <b>✅ есть ({len(_proofs)} файл.)</b>{_verdict} — сверь документ и деньги, затем «👁 Посмотреть чек»"
                   if _proofs else "🧾 Документ чека: <b>нет</b>")
+    _amt_line = ""
+    try:
+        _d = json.loads(o.get("proof_details") or "{}")
+        if _d.get("amount") is not None:
+            _m = "✅ совпадает с ценой" if _d.get("amount_match") else ("⚠️ НЕ совпадает с ценой!" if _d.get("amount_match") is False else "")
+            _amt_line = f"\n💵 Сумма в чеке: <b>{_d['amount']:.0f} ₽</b> {_m}"
+        if _d.get("duplicate_of"):
+            _amt_line += f"\n🔴 Этот чек уже был в заказе #{_d['duplicate_of']}!"
+    except Exception: pass
     return (f"🧾 <b>Заказ #{o['id']}</b>\n\n"
             f"Покупатель: @{_esc(o['username'] or o['user_id'])} (id {o['user_id']})\n"
             f"Товар: <b>{_esc(o['product'])}</b> ({_esc(o['period'])})\n"
             f"Цена: <b>{o['price']} ₽</b>\nДата: {_esc(o.get('created'))}\n"
-            f"Статус: {store.STATUS_LABELS.get(o.get('status') or 'new','')}\n{proof_line}\n{file_line}\n\n"
+            f"Статус: {store.STATUS_LABELS.get(o.get('status') or 'new','')}\n{proof_line}{_amt_line}"
+            + (f"\n🏷 Промокод: <b>{_esc(o.get('promo_code'))}</b>" if o.get("promo_code") else "")
+            + f"\n{file_line}\n\n"
             f"Порядок: 👁 чек → 💰 Оплачен → 📤 файл покупателю")
+
+TICKET_STATUS = {"open": "🆕 Ждёт ответа", "answered": "💬 Отвечено (ждём покупателя)", "closed": "✅ Закрыто"}
+
+def support_kb():
+    rows = []
+    for t in store.list_tickets(limit=15):
+        who = t.get("username") or t.get("user_id")
+        rows.append([InlineKeyboardButton(
+            f"#{t['id']} @{who} — {TICKET_STATUS.get(t.get('status') or 'open', '')}"[:44],
+            callback_data=f"adm_ticket|{t['id']}")])
+    rows.append([InlineKeyboardButton("↩ В админку", callback_data="adm_menu")])
+    return InlineKeyboardMarkup(rows)
+
+def support_text():
+    ts = store.list_tickets(limit=15)
+    if not ts:
+        return "🎧 <b>Поддержка</b>\n\nОткрытых обращений нет 🎉\nПокупатели пишут кнопкой «💬 Тех-поддержка» в боте."
+    return "🎧 <b>Обращения поддержки</b> — нажми на обращение, чтобы прочитать и ответить 👇\n\n" + "\n".join(
+        f"#{t['id']} @{_esc(t.get('username') or t.get('user_id'))} — {TICKET_STATUS.get(t.get('status') or 'open', '')}"
+        for t in ts)
+
+def ticket_text(t):
+    msgs = store.ticket_messages(t["id"], limit=8)
+    hist = "\n".join(
+        ("🛠 <b>Ты:</b> " if m.get("is_admin") else "👤 <b>Покупатель:</b> ") + _esc((m.get("text") or "")[:300])
+        for m in msgs) or "—"
+    return (f"🎧 <b>Обращение #{t['id']}</b>\n"
+            f"Покупатель: @{_esc(t.get('username') or t.get('user_id'))} (id {_esc(t.get('user_id'))})\n"
+            f"Статус: {TICKET_STATUS.get(t.get('status') or 'open', '')}\n\n{hist}")
+
+def ticket_kb(t):
+    rows = []
+    if (t.get("status") or "open") != "closed":
+        rows.append([InlineKeyboardButton("✉️ Ответить покупателю", callback_data=f"sup_reply|{t['id']}"),
+                     InlineKeyboardButton("✅ Закрыть обращение", callback_data=f"sup_close|{t['id']}")])
+    rows.append([InlineKeyboardButton("↩ К обращениям", callback_data="adm_support")])
+    return InlineKeyboardMarkup(rows)
+
+# ---------- промокоды ----------
+def promos_kb():
+    rows = [[InlineKeyboardButton(
+        f"{'✅' if p.get('active') else '🚫'} {_esc(p['code'])} −{p['percent']}% · исп. {p.get('uses') or 0}",
+        callback_data=f"promo_view|{p['code']}")]
+        for p in store.list_promos()]
+    rows.append([InlineKeyboardButton("➕ Создать промокод", callback_data="promo_add")])
+    rows.append([InlineKeyboardButton("↩ В админку", callback_data="adm_menu")])
+    return InlineKeyboardMarkup(rows)
+
+def promos_text():
+    ps = store.list_promos()
+    if not ps:
+        return "🏷 <b>Промокодов пока нет.</b>\nСоздай первый: код + скидка в процентах. Покупатель вводит его на экране оплаты."
+    return "🏷 <b>Промокоды</b> — нажми на код, чтобы включить/выключить или удалить 👇\n\n" + "\n".join(
+        f"{'✅' if p.get('active') else '🚫'} <b>{_esc(p['code'])}</b> — скидка {p['percent']}%, использовано: {p.get('uses') or 0}"
+        for p in ps)
+
+def promo_text(p):
+    return (f"🏷 <b>Промокод {_esc(p['code'])}</b>\n\n"
+            f"Скидка: <b>{p['percent']}%</b>\n"
+            f"Статус: {'✅ активен' if p.get('active') else '🚫 выключен'}\n"
+            f"Использован раз: <b>{p.get('uses') or 0}</b>\n"
+            f"Создан: {_esc(p.get('created'))}")
+
+def promo_kb(p):
+    code = p["code"]
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🚫 Выключить" if p.get("active") else "✅ Включить", callback_data=f"promo_toggle|{code}")],
+        [InlineKeyboardButton("🗑 Удалить промокод", callback_data=f"promo_del|{code}")],
+        [InlineKeyboardButton("↩ К промокодам", callback_data="adm_promos")],
+    ])
+
+# ---------- рассылка ----------
+def broadcast_kb():
+    rows = [
+        [InlineKeyboardButton("👥 Всем пользователям бота", callback_data="bcast_all")],
+        [InlineKeyboardButton("🛒 Всем покупателям (оплатившим)", callback_data="bcast_buyers")],
+    ]
+    for p in store.list_products():
+        rows.append([InlineKeyboardButton(f"📦 Покупателям: {_esc(p['name'])[:26]}", callback_data=f"bcast_prod|{p['code']}")])
+    rows.append([InlineKeyboardButton("↩ В админку", callback_data="adm_menu")])
+    return InlineKeyboardMarkup(rows)
+
+def broadcast_text():
+    return ("📣 <b>Рассылка акции</b>\n\nВыбери, кому отправить:\n"
+            "• всем пользователям — все, кто запускал бота;\n"
+            "• всем покупателям — кто оплачивал (без отменённых);\n"
+            "• покупателям товара — кто покупал конкретный товар.\n\n"
+            "Дальше пришлёшь текст акции следующим сообщением, подтвердишь отправку — и бот разошлёт всем.")
 
 SETTING_LABELS = {
     "payment_text": "💳 Реквизиты оплаты", "channel_url": "📣 Ссылка на канал",
@@ -179,6 +289,7 @@ SETTING_LABELS = {
 def settings_kb():
     rows = [[InlineKeyboardButton(label, callback_data=f"aset_edit|{key}")]
             for key, label in SETTING_LABELS.items()]
+    rows.append([InlineKeyboardButton("📷 QR-код СБП на экране оплаты", callback_data="aset_qr")])
     rows.append([InlineKeyboardButton("🔐 Сменить пароль админки", callback_data="adm_changepass")])
     rows.append([InlineKeyboardButton("↩ В админку", callback_data="adm_menu")])
     return InlineKeyboardMarkup(rows)
@@ -439,6 +550,93 @@ async def route(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await _edit(q, products_text(), products_kb()); return _set(ctx, PROD_LIST)
     if data == "adm_orders":
         await _edit(q, orders_text(), orders_kb()); return _set(ctx, ORDERS)
+    if data == "adm_support":
+        await _edit(q, support_text(), support_kb()); return _set(ctx, MENU)
+    if data == "adm_clearproofs":
+        _n = store.clear_proofs_for_done()
+        await q.answer(f"🧹 Убрано чеков у выданных заказов: {_n}", show_alert=True)
+        await _edit(q, orders_text(), orders_kb()); return _set(ctx, ORDERS)
+    if parts[0] == "adm_ticket" and len(parts) == 2:
+        try: _tid = int(parts[1])
+        except Exception: return _set(ctx, MENU)
+        _t = store.get_ticket(_tid)
+        if not _t: await q.answer("Обращение не найдено", show_alert=True); return _set(ctx, MENU)
+        await _edit(q, ticket_text(_t), ticket_kb(_t)); return _set(ctx, MENU)
+    if parts[0] == "sup_reply" and len(parts) == 2:
+        try: _tid = int(parts[1])
+        except Exception: return _set(ctx, MENU)
+        ctx.user_data["support_reply_to"] = _tid
+        await q.answer(f"✉️ Обращение #{_tid}: теперь отправь текст ответа следующим сообщением", show_alert=True)
+        return _set(ctx, MENU)
+    if parts[0] == "sup_close" and len(parts) == 2:
+        try: _tid = int(parts[1])
+        except Exception: return _set(ctx, MENU)
+        _t = store.close_ticket(_tid)
+        await q.answer("✅ Обращение закрыто", show_alert=True)
+        if _t:
+            try:
+                await ctx.bot.send_message(_t["user_id"],
+                    f"✅ Обращение #{_tid} закрыто. Если вопрос ещё актуален — нажми «💬 Тех-поддержка» внизу 👇")
+            except Exception: pass
+        await _edit(q, support_text(), support_kb()); return _set(ctx, MENU)
+    if data == "adm_promos":
+        await _edit(q, promos_text(), promos_kb()); return _set(ctx, MENU)
+    if data == "promo_add":
+        ctx.user_data["pending"] = {"action": "promo_code"}
+        await _edit(q, "🏷 <b>Новый промокод</b>\n\nШаг 1/2. Введи КОД (латиница/цифры, без пробелов):\nПример: <code>SALE10</code>\n<i>/cancel — отмена</i>")
+        return _set(ctx, EDIT_FIELD)
+    if parts[0] == "promo_view" and len(parts) == 2:
+        _p = store.get_promo(parts[1])
+        if not _p: await q.answer("Промокод не найден", show_alert=True); return _set(ctx, MENU)
+        await _edit(q, promo_text(_p), promo_kb(_p)); return _set(ctx, MENU)
+    if parts[0] == "promo_toggle" and len(parts) == 2:
+        _p = store.get_promo(parts[1])
+        if _p:
+            store.set_promo_active(_p["code"], not _p.get("active"))
+            _p = store.get_promo(_p["code"])
+            await q.answer("✅ Включён" if _p.get("active") else "🚫 Выключен")
+            await _edit(q, promo_text(_p), promo_kb(_p))
+        return _set(ctx, MENU)
+    if parts[0] == "promo_del" and len(parts) == 2:
+        store.delete_promo(parts[1])
+        await q.answer("🗑 Промокод удалён", show_alert=True)
+        await _edit(q, promos_text(), promos_kb()); return _set(ctx, MENU)
+    if data == "adm_broadcast":
+        await _edit(q, broadcast_text(), broadcast_kb()); return _set(ctx, MENU)
+    if data in ("bcast_all", "bcast_buyers") or (parts[0] == "bcast_prod" and len(parts) == 2):
+        _mode = "all" if data == "bcast_all" else ("buyers" if data == "bcast_buyers" else "product")
+        _pcode = parts[1] if _mode == "product" else ""
+        _n = len(store.broadcast_recipients(_mode, _pcode))
+        ctx.user_data["pending"] = {"action": "broadcast", "mode": _mode, "product_code": _pcode}
+        await _edit(q, f"📣 <b>Рассылка</b> — получателей: <b>{_n}</b>\n\nТеперь отправь <b>текст акции</b> следующим сообщением (можно с HTML-разметкой: <b>жирный</b>, <i>курсив</i>).\n<i>/cancel — отмена</i>")
+        return _set(ctx, SETTING_INPUT)
+    if data == "bcast_go":
+        _bc = (ctx.user_data.get("pending") or {}).get("bc") or {}
+        ctx.user_data["pending"] = {}
+        _recipients = store.broadcast_recipients(_bc.get("mode", "all"), _bc.get("product_code") or None)
+        try:
+            import config as _cfg
+            if _cfg.ADMIN_ID: _recipients = [x for x in _recipients if x != _cfg.ADMIN_ID]
+        except Exception: pass
+        _sent = _failed = 0
+        for _uid in _recipients:
+            try:
+                await ctx.bot.send_message(_uid, _bc.get("text", ""), parse_mode=ParseMode.HTML)
+                _sent += 1
+            except Exception:
+                try:
+                    await ctx.bot.send_message(_uid, _bc.get("text", ""))
+                    _sent += 1
+                except Exception:
+                    _failed += 1
+            await asyncio.sleep(0.05)
+        await _edit(q, f"📣 <b>Рассылка завершена!</b>\n\nОтправлено: <b>{_sent}</b>\nНе дошло (заблокировали бота): <b>{_failed}</b>",
+                    InlineKeyboardMarkup([[InlineKeyboardButton("↩ В админку", callback_data="adm_menu")]]))
+        return _set(ctx, MENU)
+    if data == "aset_qr":
+        ctx.user_data["pending"] = {"action": "qr"}
+        await _edit(q, "📷 <b>QR-код СБП</b>\n\nОтправь картинку QR-кода <b>следующим сообщением</b> (фото или картинку-документ) — она покажется покупателю на экране оплаты вместо обычной картинки.\nЧтобы убрать QR — отправь «-».\n<i>/cancel — отмена</i>")
+        return _set(ctx, QR_INPUT)
     if data == "adm_stats":
         s = store.stats()
         await _edit(q, f"📊 <b>Статистика</b>\n\n🧾 Заказов: {s['orders_total']} (новых {s['orders_new']})\n"
@@ -556,6 +754,29 @@ async def route(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if sent: await q.answer(f"🧾 Чеков отправлено: {sent}")
         else: await q.answer("⚠️ У этого заказа чека нет", show_alert=True)
         return _set(ctx, ORDER_VIEW)
+    if parts[0] == "aorder_delproof" and len(parts) == 2:
+        try: oid = int(parts[1])
+        except Exception: return _set(ctx, ORDER_VIEW)
+        store.clear_order_proof(oid)
+        order = next((x for x in store.list_orders(limit=500) if x["id"] == oid), None)
+        await q.answer("🗑 Чек удалён из заказа", show_alert=True)
+        if order: await _edit(q, order_text(order), order_kb(order))
+        return _set(ctx, ORDER_VIEW)
+    if parts[0] == "aorder_reqproof" and len(parts) == 2:
+        try: oid = int(parts[1])
+        except Exception: return _set(ctx, ORDER_VIEW)
+        order = store.get_order(oid)
+        if not order: return _set(ctx, ORDER_VIEW)
+        try:
+            await ctx.bot.send_message(order["user_id"],
+                f"⚠️ <b>По заказу #{oid}</b> ({_esc(order.get('product'))}, {order.get('price')} ₽) чек не подошёл — "
+                f"сумма или документ не совпали.\n\nНажми кнопку ниже и пришли <b>правильный чек-документ</b> (📎 → «Файл»).",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📎 Отправить правильный чек", callback_data=f"reproof|{oid}")]]))
+            await q.answer("📩 Запрос отправлен покупателю", show_alert=True)
+        except Exception:
+            await q.answer("⚠️ Не смог написать покупателю (заблокировал бота?)", show_alert=True)
+        return _set(ctx, ORDER_VIEW)
     if parts[0] == "aorder_status" and len(parts) == 3:
         try: oid = int(parts[1])
         except Exception: return _set(ctx, ORDER_VIEW)
@@ -636,6 +857,31 @@ async def file_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     pend = ctx.user_data.get("pending") or {}
     code = pend.get("code")
+    # загрузка QR-кода СБП (действие qr вместо прикрепления файла товара)
+    if pend.get("action") == "qr":
+        msg = update.effective_message
+        _base = os.path.dirname(os.path.abspath(__file__))
+        if getattr(msg, "photo", None):
+            store.set_setting("qr_file_id", msg.photo[-1].file_id)
+            for _p in (os.path.join(_base, "custom_qr.jpg"), os.path.join(IMG_DIR, "custom_qr.jpg")):
+                try: os.remove(_p)
+                except Exception: pass
+            ctx.user_data["pending"] = {}
+            await _say(update, "✅ <b>QR-код сохранён!</b>\nТеперь он показывается покупателю на экране оплаты.\n\n" + settings_text(), settings_kb(), photo="catalog.jpg")
+            return _set(ctx, SETTINGS)
+        if getattr(msg, "document", None) and (msg.document.mime_type or "").startswith("image/"):
+            try:
+                _tgf = await ctx.bot.get_file(msg.document.file_id)
+                _data = bytes(await _tgf.download_as_bytearray())
+                with open(os.path.join(_base, "custom_qr.jpg"), "wb") as _f: _f.write(_data)
+                store.set_setting("qr_file_id", "")
+                ctx.user_data["pending"] = {}
+                await _say(update, "✅ <b>QR-код сохранён!</b>\nТеперь он показывается покупателю на экране оплаты.\n\n" + settings_text(), settings_kb(), photo="catalog.jpg")
+                return _set(ctx, SETTINGS)
+            except Exception:
+                pass
+        await _say(update, "📷 Нужна картинка QR (фото или картинку-документ). Отправь ещё раз, или /cancel.")
+        return _set(ctx, QR_INPUT)
     msg = update.effective_message
     file_id = file_type = file_name = None
     if getattr(msg, "document", None):
@@ -670,6 +916,77 @@ async def handle_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await cancel(update, ctx)
     pend = ctx.user_data.get("pending") or {}
     action = pend.get("action")
+
+    # ответ на обращение поддержки (нажали «✉️ Ответить» и пишут следующим сообщением)
+    if ctx.user_data.get("support_reply_to"):
+        _tid = int(ctx.user_data.pop("support_reply_to"))
+        _t = store.get_ticket(_tid)
+        if _t and _t.get("status") != "closed":
+            store.add_ticket_message(_tid, True, text)
+            try:
+                await ctx.bot.send_message(_t["user_id"],
+                    f"💬 <b>Ответ поддержки</b> (обращение #{_tid}):\n\n{_esc(text)}",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✉️ Написать ещё", callback_data="sup_write")]]))
+                await _say(update, f"✅ Ответ по обращению #{_tid} отправлен покупателю.")
+            except Exception:
+                await _say(update, "⚠️ Не смог отправить покупателю (он заблокировал бота?).")
+        else:
+            await _say(update, "⚠️ Это обращение уже закрыто.")
+        return _set(ctx, MENU)
+
+    if action == "promo_code":
+        _code = text.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9_-]{3,20}", _code):
+            await _say(update, "⚠️ Код — только латиница/цифры/_/- , минимум 3 символа, без пробелов. Попробуй ещё раз:")
+            return _set(ctx, EDIT_FIELD)
+        if store.get_promo(_code):
+            await _say(update, "⚠️ Такой промокод уже есть. Придумай другой:")
+            return _set(ctx, EDIT_FIELD)
+        pend["action"] = "promo_percent"; pend["promo_code"] = _code
+        await _say(update, f"Шаг 2/2. Код <code>{_esc(_code)}</code>. Введи СКИДКУ в процентах (число от 1 до 90):\nПример: <code>15</code>")
+        return _set(ctx, EDIT_PRICES)
+
+    if action == "promo_percent":
+        try: _pct = int(re.sub(r"[^\d]", "", text))
+        except Exception: _pct = 0
+        if not (1 <= _pct <= 90):
+            await _say(update, "⚠️ Введи число от 1 до 90 (процент скидки):")
+            return _set(ctx, EDIT_PRICES)
+        _code = pend.get("promo_code", "")
+        store.create_promo(_code, _pct)
+        ctx.user_data["pending"] = {}
+        _p = store.get_promo(_code)
+        await _say(update, "✅ <b>Промокод создан!</b>\nПокупатель вводит его на экране оплаты кнопкой «🏷 Ввести промокод».\n\n" + promo_text(_p), promo_kb(_p))
+        return _set(ctx, MENU)
+
+    if action == "qr":
+        if text == "-":
+            store.set_setting("qr_file_id", "")
+            _base = os.path.dirname(os.path.abspath(__file__))
+            for _p in (os.path.join(_base, "custom_qr.jpg"), os.path.join(IMG_DIR, "custom_qr.jpg")):
+                try: os.remove(_p)
+                except Exception: pass
+            ctx.user_data["pending"] = {}
+            await _say(update, "🗑 QR-код убран с экрана оплаты.", settings_kb(), photo="catalog.jpg")
+            return _set(ctx, SETTINGS)
+        await _say(update, "📷 Нужна именно КАРТИНКА QR. Отправь её фото или документом следующим сообщением (или «-» чтобы убрать).")
+        return _set(ctx, QR_INPUT)
+
+    if action == "broadcast":
+        _mode = pend.get("mode", "all"); _pcode = pend.get("product_code", "")
+        _recipients = store.broadcast_recipients(_mode, _pcode or None)
+        try:
+            import config as _cfg
+            if _cfg.ADMIN_ID: _recipients = [x for x in _recipients if x != _cfg.ADMIN_ID]
+        except Exception: pass
+        ctx.user_data["pending"] = {"action": "broadcast_done", "bc": {"mode": _mode, "product_code": _pcode, "text": text}}
+        _kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"🚀 Отправить ({len(_recipients)} чел.)", callback_data="bcast_go")],
+            [InlineKeyboardButton("❌ Отмена", callback_data="adm_menu")],
+        ])
+        await _say(update, f"📣 <b>Предпросмотр рассылки</b> — получат: <b>{len(_recipients)}</b> чел.\n\n{text}\n\nОтправляем?", _kb)
+        return _set(ctx, MENU)
 
     if action == "banner":
         await _say(update, "⚠️ Нужна именно КАРТИНКА. Отправь баннер фото следующим сообщением, или /cancel.")
@@ -782,6 +1099,7 @@ def conversation():
             CHANGE_PASS: [tx],
             FILE_INPUT: [MessageHandler(filters.Document.ALL | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.AUDIO, file_input), tx],
             BANNER_INPUT: [MessageHandler(filters.PHOTO | filters.Document.ALL, banner_input), tx],
+            QR_INPUT: [MessageHandler(filters.Document.ALL | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.AUDIO, file_input), tx],
         },
         fallbacks=[CommandHandler("cancel", cancel), CommandHandler("adminlogout", logout_cmd)],
         allow_reentry=True,

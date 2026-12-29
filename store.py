@@ -33,6 +33,12 @@ def init_db():
         status TEXT DEFAULT 'new', product_code TEXT,
         proof_file_id TEXT, proof_type TEXT, proof_name TEXT, proof_files_json TEXT,
         proof_verdict TEXT, proof_score INTEGER, proof_details TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS tickets(id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER, username TEXT, status TEXT DEFAULT 'open', created TEXT, updated TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS ticket_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ticket_id INTEGER, is_admin INTEGER DEFAULT 0, text TEXT, created TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS promos(code TEXT PRIMARY KEY, percent INTEGER,
+        active INTEGER DEFAULT 1, uses INTEGER DEFAULT 0, created TEXT)""")
     c.execute("""CREATE TABLE IF NOT EXISTS products(code TEXT PRIMARY KEY, name TEXT, platform TEXT,
         description TEXT, prices_json TEXT, active INTEGER DEFAULT 1, sort_order INTEGER DEFAULT 0,
         file_id TEXT, file_type TEXT, file_name TEXT)""")
@@ -43,7 +49,7 @@ def init_db():
         c.execute("ALTER TABLE orders ADD COLUMN status TEXT DEFAULT 'new'")
     if "product_code" not in cols:
         c.execute("ALTER TABLE orders ADD COLUMN product_code TEXT")
-    for col in ("proof_file_id", "proof_type", "proof_name", "proof_files_json", "proof_verdict", "proof_details"):
+    for col in ("proof_file_id", "proof_type", "proof_name", "proof_files_json", "proof_verdict", "proof_details", "proof_unique", "promo_code"):
         if col not in cols:
             c.execute(f"ALTER TABLE orders ADD COLUMN {col} TEXT")
     if "proof_score" not in cols:
@@ -83,20 +89,21 @@ def save_user(u):
               (u.id, u.username or "", datetime.now().isoformat(timespec="seconds")))
     c.commit(); c.close()
 
-def save_order(u, product, period, price, code=None, proof_files=None, proof_analysis=None):
+def save_order(u, product, period, price, code=None, proof_files=None, proof_analysis=None, promo=None):
     proof_files = proof_files or []
     first = proof_files[0] if proof_files else {}
     pa = proof_analysis or {}
     c = _conn()
     cur = c.execute("""INSERT INTO orders(user_id,username,product,period,price,created,status,product_code,
-        proof_file_id,proof_type,proof_name,proof_files_json,proof_verdict,proof_score,proof_details)
-        VALUES(?,?,?,?,?,?, 'new', ?,?,?,?,?,?,?,?)""",
+        proof_file_id,proof_type,proof_name,proof_files_json,proof_verdict,proof_score,proof_details,proof_unique,promo_code)
+        VALUES(?,?,?,?,?,?, 'new', ?,?,?,?,?,?,?,?,?,?)""",
                     (u.id, u.username or "", product, period, price,
                      datetime.now().isoformat(timespec="seconds"), code or "",
                      first.get("file_id", ""), first.get("type", ""), first.get("name", ""),
                      json.dumps(proof_files, ensure_ascii=False) if proof_files else "",
                      pa.get("label", ""), int(pa.get("score", 0) or 0),
-                     json.dumps(pa, ensure_ascii=False) if pa else ""))
+                     json.dumps(pa, ensure_ascii=False) if pa else "",
+                     first.get("unique", ""), promo or ""))
     oid = cur.lastrowid; c.commit(); c.close()
     return oid
 
@@ -125,6 +132,160 @@ def set_order_status(oid, status):
     row = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
     c.commit(); c.close()
     return dict(row) if row else None
+
+def find_proof_order(unique):
+    """Заказ, к которому уже прикрепляли такой же документ-чека (file_unique_id), или None."""
+    if not unique: return None
+    c = _conn()
+    r = c.execute("SELECT id FROM orders WHERE proof_unique=? AND COALESCE(proof_file_id,'')!='' ORDER BY id LIMIT 1",
+                  (unique,)).fetchone()
+    c.close()
+    return r[0] if r else None
+
+_PROOF_CLEAR = ("proof_file_id='', proof_type='', proof_name='', proof_files_json='', "
+                "proof_verdict='', proof_score=0, proof_details='', proof_unique=''")
+
+def clear_order_proof(oid):
+    c = _conn()
+    c.execute(f"UPDATE orders SET {_PROOF_CLEAR} WHERE id=?", (oid,))
+    c.commit(); c.close()
+
+def clear_proofs_for_done():
+    """Убрать чеки у всех выданных заказов (чтобы не копились). Возвращает число очищенных."""
+    c = _conn()
+    cur = c.execute(f"UPDATE orders SET {_PROOF_CLEAR} WHERE COALESCE(status,'new')='done' AND COALESCE(proof_file_id,'')!=''")
+    n = cur.rowcount; c.commit(); c.close()
+    return n
+
+def get_order(oid):
+    c = _conn()
+    r = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+    c.close(); return dict(r) if r else None
+
+def update_order_proof(oid, proof_files, proof_analysis=None):
+    """Покупатель прислал правильный чек по запрашиваемому заказу — заменить документ и вернуть статус в «новый»."""
+    proof_files = proof_files or []
+    first = proof_files[0] if proof_files else {}
+    pa = proof_analysis or {}
+    c = _conn()
+    c.execute("""UPDATE orders SET status='new', proof_file_id=?, proof_type=?, proof_name=?,
+        proof_files_json=?, proof_verdict=?, proof_score=?, proof_details=?, proof_unique=? WHERE id=?""",
+              (first.get("file_id", ""), first.get("type", ""), first.get("name", ""),
+               json.dumps(proof_files, ensure_ascii=False) if proof_files else "",
+               pa.get("label", ""), int(pa.get("score", 0) or 0),
+               json.dumps(pa, ensure_ascii=False) if pa else "", first.get("unique", ""), oid))
+    c.commit(); c.close()
+
+# ---------- промокоды ----------
+def create_promo(code, percent):
+    c = _conn()
+    c.execute("INSERT INTO promos(code,percent,active,uses,created) VALUES(?,?,1,0,?)",
+              (code.upper(), int(percent), datetime.now().isoformat(timespec="seconds")))
+    c.commit(); c.close()
+
+def get_promo(code):
+    if not code: return None
+    c = _conn()
+    r = c.execute("SELECT * FROM promos WHERE code=?", (str(code).upper(),)).fetchone()
+    c.close(); return dict(r) if r else None
+
+def list_promos():
+    c = _conn()
+    rows = [dict(r) for r in c.execute("SELECT * FROM promos ORDER BY created DESC").fetchall()]
+    c.close(); return rows
+
+def set_promo_active(code, active):
+    c = _conn()
+    c.execute("UPDATE promos SET active=? WHERE code=?", (1 if active else 0, code.upper()))
+    c.commit(); c.close()
+
+def delete_promo(code):
+    c = _conn(); c.execute("DELETE FROM promos WHERE code=?", (code.upper(),)); c.commit(); c.close()
+
+def use_promo(code):
+    if not code: return
+    c = _conn()
+    c.execute("UPDATE promos SET uses=uses+1 WHERE code=?", (code.upper(),))
+    c.commit(); c.close()
+
+# ---------- рассылка ----------
+def broadcast_recipients(mode, product_code=None):
+    """mode: 'all' — все пользователи, 'buyers' — все покупатели, 'product' — покупатели товара."""
+    c = _conn()
+    if mode == "product" and product_code:
+        rows = c.execute("""SELECT DISTINCT user_id FROM orders
+            WHERE product_code=? AND COALESCE(status,'new')!='cancelled'""", (product_code,)).fetchall()
+    elif mode == "buyers":
+        rows = c.execute("""SELECT DISTINCT user_id FROM orders
+            WHERE COALESCE(status,'new')!='cancelled'""").fetchall()
+    else:
+        rows = c.execute("SELECT user_id FROM users").fetchall()
+    c.close()
+    return [r[0] for r in rows if r[0]]
+
+def orders_waiting(min_age_seconds=300):
+    """Новые заказы старше N секунд (для напоминаний админу)."""
+    now = datetime.now(); out = []
+    for o in list_orders(limit=500, status="new"):
+        try: created = datetime.fromisoformat(o.get("created") or "")
+        except Exception: continue
+        age = (now - created).total_seconds()
+        if age >= min_age_seconds:
+            o = dict(o); o["age_minutes"] = int(age // 60); out.append(o)
+    return out
+
+# ---------- обращения в поддержку (тикеты) ----------
+def get_or_open_ticket(u):
+    c = _conn()
+    r = c.execute("SELECT * FROM tickets WHERE user_id=? AND status!='closed' ORDER BY id DESC LIMIT 1",
+                  (u.id,)).fetchone()
+    if r:
+        c.close(); return dict(r)
+    now = datetime.now().isoformat(timespec="seconds")
+    cur = c.execute("INSERT INTO tickets(user_id,username,status,created,updated) VALUES(?,?, 'open',?,?)",
+                    (u.id, u.username or "", now, now))
+    tid = cur.lastrowid; c.commit()
+    r = c.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone()
+    c.close(); return dict(r)
+
+def add_ticket_message(tid, is_admin, text):
+    c = _conn()
+    now = datetime.now().isoformat(timespec="seconds")
+    c.execute("INSERT INTO ticket_messages(ticket_id,is_admin,text,created) VALUES(?,?,?,?)",
+              (tid, 1 if is_admin else 0, (text or "")[:4000], now))
+    c.execute("UPDATE tickets SET status=?, updated=? WHERE id=?",
+              ("answered" if is_admin else "open", now, tid))
+    c.commit(); c.close()
+
+def get_ticket(tid):
+    c = _conn()
+    r = c.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone()
+    c.close(); return dict(r) if r else None
+
+def list_tickets(limit=20):
+    c = _conn()
+    rows = [dict(r) for r in c.execute(
+        "SELECT * FROM tickets WHERE status!='closed' ORDER BY updated DESC LIMIT ?", (limit,)).fetchall()]
+    c.close(); return rows
+
+def open_tickets_count():
+    c = _conn()
+    n = c.execute("SELECT COUNT(*) FROM tickets WHERE status!='closed'").fetchone()[0]
+    c.close(); return n
+
+def ticket_messages(tid, limit=10):
+    c = _conn()
+    rows = [dict(r) for r in c.execute(
+        "SELECT * FROM ticket_messages WHERE ticket_id=? ORDER BY id DESC LIMIT ?", (tid, limit)).fetchall()]
+    c.close(); return list(reversed(rows))
+
+def close_ticket(tid):
+    c = _conn()
+    c.execute("UPDATE tickets SET status='closed', updated=? WHERE id=?",
+              (datetime.now().isoformat(timespec="seconds"), tid))
+    r = c.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone()
+    c.commit(); c.close()
+    return dict(r) if r else None
 
 def stats():
     c = _conn()
