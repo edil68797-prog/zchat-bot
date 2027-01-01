@@ -59,13 +59,42 @@ def _keyword_score(text, score, reasons):
         score += 5; reasons.append("найдена дата числом")
     return score
 
-def analyze_document(data: bytes, filename: str = "", mime: str = ""):
+def _parse_num(raw):
+    raw = raw.replace("\u00a0", "").replace(" ", "")
+    if "," in raw and "." in raw:
+        raw = raw.replace(".", "").replace(",", ".")
+    elif "," in raw:
+        raw = raw.replace(",", ".")
+    elif re.fullmatch(r"\d{1,3}(\.\d{3})+", raw):
+        raw = raw.replace(".", "")
+    return float(raw)
+
+def _money_nums(s, require_currency=False):
+    suffix = r"(?:₽|руб\.?|rub\.?)" if require_currency else r"(?:₽|руб\.?|rub\.?)?"
+    out = []
+    for m in re.finditer(r"(\d{1,3}(?:[ \u00a0.]\d{3})+(?:[.,]\d{2})?|\d+[.,]\d{2}|\d+)\s*" + suffix, s or "", re.I):
+        try: out.append(_parse_num(m.group(1)))
+        except Exception: pass
+    return out
+
+def _extract_amount(text):
+    """Ищет сумму платежа: сначала в строках со словами сумма/итого/оплачено, иначе последнюю сумму с валютой."""
+    keys = ("сумм", "итого", "amount", "total", "оплачен", "списано", "перевод", "payment", "к оплате")
+    for line in (text or "").splitlines():
+        if any(k in line.lower() for k in keys):
+            vals = _money_nums(line)
+            if vals: return vals[-1]
+    vals = _money_nums(text, require_currency=True)
+    return vals[-1] if vals else None
+
+def analyze_document(data: bytes, filename: str = "", mime: str = "", expected_price=None):
     reasons, score = [], 0
     ext = _ext(filename)
     magic = _magic(data or b"")
     size = len(data or b"")
     result = {"score": 0, "label": "", "level": "", "valid_format": False,
-              "ext": ext, "magic": magic or "", "size": size, "reasons": reasons, "text_found": False}
+              "ext": ext, "magic": magic or "", "size": size, "reasons": reasons, "text_found": False,
+              "amount": None, "amount_match": None, "duplicate_of": None}
     if size == 0:
         reasons.append("файл пустой"); result.update(label="🔴 НЕ ПОХОЖ НА ОРИГИНАЛ", level="red"); return result
     # --- какой это на самом деле тип файла ---
@@ -125,6 +154,22 @@ def analyze_document(data: bytes, filename: str = "", mime: str = ""):
         except Exception:
             reasons.append("картинка не открылась (битый файл?)"); score -= 15
         reasons.append("содержимое картинки автоматически не читается — проверь глазами")
+    # --- сумма из текста чека vs цена заказа ---
+    if text:
+        amt = _extract_amount(text)
+        result["amount"] = amt
+        if amt is not None and expected_price:
+            if abs(amt - float(expected_price)) < 0.01:
+                result["amount_match"] = True; score += 15
+                reasons.append(f"💵 сумма в чеке {amt:.0f} ₽ совпадает с ценой заказа")
+            else:
+                result["amount_match"] = False; score -= 25
+                score = min(score, 59)  # не зелёный вердикт при чужой сумме
+                reasons.append(f"⚠️ сумма в чеке {amt:.0f} ₽ НЕ совпадает с ценой заказа {expected_price} ₽")
+        elif amt is not None:
+            reasons.append(f"💵 сумма в чеке: {amt:.0f} ₽")
+        else:
+            reasons.append("сумму в тексте автоматически не нашёл — сверь глазами")
     score = max(0, min(100, score))
     if score >= 70:
         label, level = "🟢 ПОХОЖ НА ОРИГИНАЛ", "green"

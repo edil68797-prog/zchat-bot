@@ -100,6 +100,7 @@ class Handler(BaseHTTPRequestHandler):
     def _static_image(self, path):
         name = os.path.basename(path)
         fp = os.path.join(BASE, "images", name)
+        if not os.path.isfile(fp): fp = os.path.join(BASE, name)  # fallback: картинки в корне репо
         if not os.path.isfile(fp): return self._send(404, {"error": "not found"})
         with open(fp, "rb") as f: data = f.read()
         ctype = "image/png" if name.endswith(".png") else "image/jpeg"
