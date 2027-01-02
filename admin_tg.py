@@ -13,7 +13,7 @@ from telegram.ext import (
     CallbackQueryHandler, CommandHandler, ContextTypes,
     ConversationHandler, MessageHandler, filters,
 )
-import store
+import store, platega
 
 store.init_db()
 
@@ -73,6 +73,7 @@ def menu_kb():
          InlineKeyboardButton("📣 Рассылка", callback_data="adm_broadcast")],
         [InlineKeyboardButton("🏷 Промокоды", callback_data="adm_promos"),
          InlineKeyboardButton("🖼 Баннеры", callback_data="adm_banners")],
+        [InlineKeyboardButton("🎮 Категории игр", callback_data="adm_cats")],
         [InlineKeyboardButton("⚙️ Настройки магазина", callback_data="adm_settings"),
          InlineKeyboardButton("📊 Статистика", callback_data="adm_stats")],
         [InlineKeyboardButton("🔐 Пароль", callback_data="adm_changepass"),
@@ -108,27 +109,28 @@ def product_kb(p):
     rows = [
         [InlineKeyboardButton("✏️ Название", callback_data=f"aprod_edit|{code}|name"),
          InlineKeyboardButton("✏️ Описание", callback_data=f"aprod_edit|{code}|desc")],
-        [InlineKeyboardButton("💰 Цены", callback_data=f"aprod_edit|{code}|prices")],
-        [InlineKeyboardButton("🔄 Раздел: 🤖 Android", callback_data=f"aprod_platform|{code}|android"),
-         InlineKeyboardButton("🍎 iOS", callback_data=f"aprod_platform|{code}|ios")],
-        [InlineKeyboardButton("✉️ Gmail", callback_data=f"aprod_platform|{code}|gmail"),
-         InlineKeyboardButton("🎫 Сертификат", callback_data=f"aprod_platform|{code}|cert")],
+        [InlineKeyboardButton("💰 Цены", callback_data=f"aprod_edit|{code}|prices"),
+         InlineKeyboardButton("📖 Инструкция", callback_data=f"aprod_edit|{code}|install")],
+        [InlineKeyboardButton(f"🎮 Категория: {((store.get_category(p.get('category_id')) or {}).get('name') or 'не задана')}"[:42],
+                              callback_data=f"aprod_cat|{code}")],
         [InlineKeyboardButton("🚫 Скрыть" if p["active"] else "✅ Показать", callback_data=f"aprod_toggle|{p['code']}"),
          InlineKeyboardButton("🗑 Удалить", callback_data=f"aprod_delete|{code}")],
         [InlineKeyboardButton("↩ К списку товаров", callback_data="aprod_list")],
     ]
-    if p.get("file_id"):
-        rows.append([InlineKeyboardButton(f"📎 Файл: {(p.get('file_name') or 'прикреплён')[:24]}", callback_data=f"aprod_file|{code}"),
-                     InlineKeyboardButton("❌ Убрать файл", callback_data=f"aprod_file_del|{code}")])
-    else:
-        rows.append([InlineKeyboardButton("📎 Прикрепить файл софта", callback_data=f"aprod_file|{code}")])
+    _nfiles = len(store.get_product_files(p))
+    rows.append([InlineKeyboardButton(f"📎 Файлы товара: {_nfiles} шт.", callback_data=f"aprod_files|{code}")])
     return InlineKeyboardMarkup(rows)
 
 def product_text(p):
-    file_line = (f"\n📎 Файл: <b>{_esc(p.get('file_name') or 'прикреплён')}</b> (отправится покупателю при выдаче)"
-                 if p.get("file_id") else "\n📎 Файл: <b>нет</b> — нажми «📎 Прикрепить файл софта»")
+    _nfiles = len(store.get_product_files(p))
+    file_line = (f"\n📎 Файлов: <b>{_nfiles}</b> (отправятся покупателю при выдаче)"
+                 if _nfiles else "\n📎 Файлов: <b>нет</b> — кнопка «📎 Файлы товара»")
+    _avg, _cnt = store.product_rating(p["code"])
+    rating_line = f"\n⭐ Рейтинг: <b>{_avg}</b> ({_cnt} отзывов)" if _cnt else ""
+    inst_line = ("\n📖 Инструкция по установке: <b>задана</b> (уходит с файлом покупателю)"
+                 if p.get("install_text") else "\n📖 Инструкция: <b>нет</b> — кнопка «📖 Инструкция»")
     return (f"{'✅' if p['active'] else '🚫'} <b>{_esc(p['name'])}</b> (<code>{_esc(p['code'])}</code>)\n"
-            f"Раздел: {_esc(store.PLATFORMS.get(p['platform'], p['platform']))}{file_line}\n\n"
+            f"Раздел: {_esc(store.PLATFORMS.get(p['platform'], p['platform']))}{file_line}{rating_line}{inst_line}\n\n"
             f"{_esc(p.get('description') or '— без описания —')}\n\n"
             f"<b>Цены:</b>\n" + "\n".join(f"• {_esc(k)} — <b>{v} ₽</b>" for k, v in p["prices"].items()))
 
@@ -188,6 +190,7 @@ def order_text(o):
             f"Цена: <b>{o['price']} ₽</b>\nДата: {_esc(o.get('created'))}\n"
             f"Статус: {store.STATUS_LABELS.get(o.get('status') or 'new','')}\n{proof_line}{_amt_line}"
             + (f"\n🏷 Промокод: <b>{_esc(o.get('promo_code'))}</b>" if o.get("promo_code") else "")
+            + (f"\n⏳ Подписка до: <b>{_esc(str(o.get('expires_at'))[:10])}</b>" if o.get("expires_at") else "")
             + f"\n{file_line}\n\n"
             f"Порядок: 👁 чек → 💰 Оплачен → 📤 файл покупателю")
 
@@ -226,6 +229,72 @@ def ticket_kb(t):
         rows.append([InlineKeyboardButton("✉️ Ответить покупателю", callback_data=f"sup_reply|{t['id']}"),
                      InlineKeyboardButton("✅ Закрыть обращение", callback_data=f"sup_close|{t['id']}")])
     rows.append([InlineKeyboardButton("↩ К обращениям", callback_data="adm_support")])
+    return InlineKeyboardMarkup(rows)
+
+# ---------- категории каталога (игры / разделы) ----------
+CAT_KIND_LABELS = {"games": "🎮 Игра (Android / iOS)", "direct": "📂 Обычный раздел"}
+
+def cats_kb():
+    rows = []
+    for cat in store.list_categories():
+        rows.append([InlineKeyboardButton(
+            f"{'✅' if cat.get('active') else '🚫'} {_esc(cat['name'])} · {CAT_KIND_LABELS.get(cat.get('kind'), '')}",
+            callback_data=f"acat_view|{cat['id']}")])
+    rows.append([InlineKeyboardButton("➕ Добавить категорию", callback_data="acat_add")])
+    rows.append([InlineKeyboardButton("↩ В админку", callback_data="adm_menu")])
+    return InlineKeyboardMarkup(rows)
+
+def cats_text():
+    cs = store.list_categories()
+    if not cs:
+        return "🎮 <b>Категорий нет.</b>\nСоздай первую: например «Standoff 2» как игру — потом добавляй товары внутрь."
+    return ("🎮 <b>Категории каталога</b> — это игры и разделы на главном экране бота "
+            "(Pubg, Standoff и что добавишь сам). Нажми на категорию, чтобы изменить 👇\n\n" + "\n".join(
+        f"{'✅' if c.get('active') else '🚫'} <b>{_esc(c['name'])}</b> — {CAT_KIND_LABELS.get(c.get('kind'), '')}, товаров: {store.category_product_count(c['id'])}"
+        for c in cs))
+
+def category_text(cat):
+    return (f"🎮 <b>{_esc(cat['name'])}</b>\n\n"
+            f"Тип: {_esc(CAT_KIND_LABELS.get(cat.get('kind'), cat.get('kind')))}\n"
+            f"Статус: {'✅ активна (видна в боте)' if cat.get('active') else '🚫 скрыта'}\n"
+            f"Товаров внутри: <b>{store.category_product_count(cat['id'])}</b>\n\n"
+            + ("Покупатель: категория → Android/iOS → товар." if cat.get("kind") == "games"
+               else "Покупатель: категория → список товаров сразу."))
+
+def category_kb(cat):
+    cid = cat["id"]
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✏️ Переименовать", callback_data=f"acat_rename|{cid}"),
+         InlineKeyboardButton("🚫 Скрыть" if cat.get("active") else "✅ Показать", callback_data=f"acat_toggle|{cid}")],
+        [InlineKeyboardButton("🗑 Удалить категорию", callback_data=f"acat_del|{cid}")],
+        [InlineKeyboardButton("↩ К категориям", callback_data="adm_cats")],
+    ])
+
+def category_pick_kb():
+    rows = [[InlineKeyboardButton(f"{_esc(c['name'])[:34]}", callback_data=f"acat_pick|{c['id']}")]
+            for c in store.list_categories()]
+    if not rows:
+        rows.append([InlineKeyboardButton("➕ Сначала создай категорию в 🎮 Категории игр", callback_data="adm_cats")])
+    return InlineKeyboardMarkup(rows)
+
+# ---------- файлы товара (несколько) ----------
+def product_files_text(p):
+    files = store.get_product_files(p)
+    if not files:
+        return (f"📎 <b>Файлов у товара «{_esc(p['name'])}» нет.</b>\n\n"
+                f"Нажми «➕ Добавить файл» и пришли файл сообщением. Можно несколько подряд — "
+                f"все уйдут покупателю при выдаче.")
+    lines = "\n".join(f"{i+1}. {_esc(f.get('name') or 'файл')} ({_esc(f.get('type') or 'document')})"
+                      for i, f in enumerate(files))
+    return (f"📎 <b>Файлы товара «{_esc(p['name'])}» ({len(files)} шт.):</b>\n{lines}\n\n"
+            f"➕ Можно добавить ещё — все отправятся покупателю при выдаче заказа.")
+
+def product_files_kb(p):
+    rows = [[InlineKeyboardButton(f"🗑 Убрать файл {i+1}: {(f.get('name') or 'файл')[:18]}",
+                                   callback_data=f"pfile_del|{p['code']}|{i}")]
+            for i, f in enumerate(store.get_product_files(p))]
+    rows.append([InlineKeyboardButton("➕ Добавить файл", callback_data=f"aprod_file|{p['code']}")])
+    rows.append([InlineKeyboardButton("↩ К товару", callback_data=f"aprod_view|{p['code']}")])
     return InlineKeyboardMarkup(rows)
 
 # ---------- промокоды ----------
@@ -290,6 +359,8 @@ def settings_kb():
     rows = [[InlineKeyboardButton(label, callback_data=f"aset_edit|{key}")]
             for key, label in SETTING_LABELS.items()]
     rows.append([InlineKeyboardButton("📷 QR-код СБП на экране оплаты", callback_data="aset_qr")])
+    rows.append([InlineKeyboardButton(f"💳 Platega автооплата: {'✅ вкл' if platega.is_enabled() else '🚫 выкл'}", callback_data="aset_platega")])
+    rows.append([InlineKeyboardButton("💾 Скачать базу данных (бэкап)", callback_data="adm_backup")])
     rows.append([InlineKeyboardButton("🔐 Сменить пароль админки", callback_data="adm_changepass")])
     rows.append([InlineKeyboardButton("↩ В админку", callback_data="adm_menu")])
     return InlineKeyboardMarkup(rows)
@@ -302,6 +373,34 @@ def settings_text():
             f"💬 Поддержка: {short(s['support_url'])}\n🍎 Сертификат: {short(s['cert_url'])}\n"
             f"💳 Реквизиты: {short(s['payment_text'], 120)}…\n\n"
             f"Нажми на пункт, чтобы изменить 👇")
+
+def platega_text():
+    _mid = platega.merchant_id(); _sec = platega.secret()
+    _en = platega.is_enabled()
+    _env_mid = bool(os.getenv("PLATEGA_MERCHANT_ID"))
+    _env_on = os.getenv("PLATEGA_ENABLED") not in (None, "")
+    _mid_view = ((_mid[:4] + "•••" + _mid[-4:]) if len(_mid) > 8 else ("задан" if _mid else "— не задан —"))
+    _src = "переменные Render (Environment)" if _env_mid else ("эта админка" if _mid else "—")
+    return ("💳 <b>Platega — автоматическая оплата</b>\n\n"
+            f"Статус: {'✅ <b>включена</b>' if _en else '🚫 <b>выключена</b> (нет ключей или отключена ниже)'}\n"
+            f"Merchant ID: <code>{_esc(_mid_view)}</code> (источник: {_src})\n"
+            f"Секретный ключ: <b>{'✅ задан' if _sec else '❌ не задан'}</b>\n"
+            f"Автовыдача файла после оплаты: <b>{'✅ вкл' if platega.auto_deliver() else '🚫 выкл (сначала «Оплачен», файл — кнопкой)'}</b>\n\n"
+            "⚙️ <b>Что сделать в кабинете Platega:</b>\n"
+            "1) Настройки → Callback URLs: укажи <code>https://адрес-твоего-бота-на-Render/platega/callback</code>\n"
+            "2) Попроси менеджера включить магазину <b>многоразовые платёжные ссылки</b> (reusable payment links) — это делается отдельно.\n\n"
+            "Бот сам создаёт персональную многоразовую ссылку под покупателя и товар: после оплаты по webhook файл уходит автоматически, чек присылать не нужно.\n"
+            + ("\n<i>Включением сейчас управляет переменная PLATEGA_ENABLED на Render.</i>" if _env_on else ""))
+
+def platega_kb():
+    _en = platega.enabled_setting()
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(("🚫 Выключить автооплату" if _en else "✅ Включить автооплату"), callback_data="apl_toggle")],
+        [InlineKeyboardButton(f"📤 Автовыдача после оплаты: {'✅ вкл' if platega.auto_deliver() else '🚫 выкл'}", callback_data="apl_auto")],
+        [InlineKeyboardButton("🆔 Merchant ID", callback_data="apl_mid")],
+        [InlineKeyboardButton("🔑 Секретный ключ", callback_data="apl_secret")],
+        [InlineKeyboardButton("↩ В настройки", callback_data="adm_settings")],
+    ])
 
 def platform_add_kb():
     return InlineKeyboardMarkup([
@@ -420,25 +519,46 @@ async def send_order_file(bot_obj, order):
     p = store.get_product(order.get("product_code") or "") if order.get("product_code") else None
     if not p or not p.get("file_id"):
         p = store.get_product_by_name(order.get("product", ""))
-    if not p or not p.get("file_id"): return False
+    if not p: return False
+    _files = store.get_product_files(p)
+    if not _files: return False
     desc = re.sub(r"</?[a-zA-Z][^>]*>", "", p.get("description") or "").strip()
+    _inst = re.sub(r"</?[a-zA-Z][^>]*>", "", p.get("install_text") or "").strip()
     caption = (f"📦 Твой товар по заказу #{order['id']}\n{p['name']} ({order.get('period','')})"
-               + (f"\n\n{desc}" if desc else "") + "\n\nПриятной игры! 🎮")[:1000]
-    try:
-        ft = p.get("file_type") or "document"
-        if ft == "photo":
-            await bot_obj.send_photo(order["user_id"], photo=p["file_id"], caption=caption)
-        elif ft == "video":
-            await bot_obj.send_video(order["user_id"], video=p["file_id"], caption=caption)
-        elif ft == "animation":
-            await bot_obj.send_animation(order["user_id"], animation=p["file_id"], caption=caption)
-        elif ft == "audio":
-            await bot_obj.send_audio(order["user_id"], audio=p["file_id"], caption=caption)
-        else:
-            await bot_obj.send_document(order["user_id"], document=p["file_id"], caption=caption)
-        return True
-    except Exception:
-        return False
+               + (f"\n\n{desc}" if desc else "")
+               + (f"\n\n📖 Установка:\n{_inst}" if _inst else "")
+               + "\n\nПриятной игры! 🎮")[:1000]
+    _sent = False
+    for _i, _f in enumerate(_files):
+        _cap = caption if _i == 0 else f"📦 Файл {_i+1}/{len(_files)} к заказу #{order['id']}\n{p['name']}"
+        try:
+            ft = _f.get("type") or "document"
+            if ft == "photo":
+                await bot_obj.send_photo(order["user_id"], photo=_f["file_id"], caption=_cap)
+            elif ft == "video":
+                await bot_obj.send_video(order["user_id"], video=_f["file_id"], caption=_cap)
+            elif ft == "animation":
+                await bot_obj.send_animation(order["user_id"], animation=_f["file_id"], caption=_cap)
+            elif ft == "audio":
+                await bot_obj.send_audio(order["user_id"], audio=_f["file_id"], caption=_cap)
+            else:
+                await bot_obj.send_document(order["user_id"], document=_f["file_id"], caption=_cap)
+            _sent = True
+        except Exception:
+            continue
+    if not _sent: return False
+    # первая выдача: срок подписки (для напоминания о продлении) + просьба оценить товар
+    if not order.get("expires_at"):
+        _days = store.parse_period_days(order.get("period"))
+        if _days: store.set_order_expiry(order["id"], _days)
+        try:
+            await bot_obj.send_message(order["user_id"],
+                "⭐ Как тебе товар? Оцени, пожалуйста — это поможет другим покупателям:",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton(f"{n}★", callback_data=f"rate|{order['id']}|{n}") for n in range(1, 6)]]))
+        except Exception:
+            pass
+    return True
 
 def order_proofs(order):
     """Список чеков заказа: [{'file_id','type','name'}, ...]"""
@@ -637,10 +757,141 @@ async def route(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data["pending"] = {"action": "qr"}
         await _edit(q, "📷 <b>QR-код СБП</b>\n\nОтправь картинку QR-кода <b>следующим сообщением</b> (фото или картинку-документ) — она покажется покупателю на экране оплаты вместо обычной картинки.\nЧтобы убрать QR — отправь «-».\n<i>/cancel — отмена</i>")
         return _set(ctx, QR_INPUT)
+    if data == "aset_platega":
+        await _edit(q, platega_text(), platega_kb()); return _set(ctx, SETTINGS)
+    if data == "apl_toggle":
+        store.set_setting("platega_enabled", "0" if platega.enabled_setting() else "1")
+        await q.answer("💳 Platega: " + ("включена" if platega.enabled_setting() else "выключена"))
+        await _edit(q, platega_text(), platega_kb()); return _set(ctx, SETTINGS)
+    if data == "apl_auto":
+        store.set_setting("platega_auto_deliver", "0" if platega.auto_deliver() else "1")
+        await q.answer("📤 Автовыдача: " + ("вкл" if platega.auto_deliver() else "выкл"))
+        await _edit(q, platega_text(), platega_kb()); return _set(ctx, SETTINGS)
+    if data == "apl_mid":
+        ctx.user_data["pending"] = {"action": "platega_mid"}
+        await _edit(q, "🆔 <b>Merchant ID Platega</b>\n\nВведи Merchant ID из кабинета Platega (Настройки) следующим сообщением.\n<i>/cancel — отмена. «-» — очистить.</i>")
+        return _set(ctx, SETTING_INPUT)
+    if data == "apl_secret":
+        ctx.user_data["pending"] = {"action": "platega_secret"}
+        await _edit(q, "🔑 <b>Секретный ключ Platega</b>\n\nВведи секретный ключ (X-Secret) следующим сообщением — я сразу удалю это сообщение.\nНикому не показывай ключ на скриншотах.\n<i>/cancel — отмена. «-» — очистить.</i>")
+        return _set(ctx, SETTING_INPUT)
+    if data == "adm_backup":
+        store.checkpoint_db()
+        await q.answer("💾 Отправляю копию базы…")
+        try:
+            with open(store.DB_PATH, "rb") as _f:
+                await ctx.bot.send_document(uid, document=_f, filename="zchat_orders_backup.db",
+                    caption="💾 Бэкап базы Z CHAT (заказы, товары, настройки, переписка). Храни в надёжном месте — после перезапуска сервера база пересоздаётся.")
+            await q.answer("💾 База отправлена выше 👆", show_alert=True)
+        except Exception:
+            await q.answer("⚠️ Не смог отправить файл базы", show_alert=True)
+        return _set(ctx, SETTINGS)
+    # ----- категории каталога -----
+    if data == "adm_cats":
+        await _edit(q, cats_text(), cats_kb()); return _set(ctx, MENU)
+    if parts[0] == "acat_view" and len(parts) == 2:
+        _c = store.get_category(parts[1])
+        if not _c: await q.answer("Категория не найдена", show_alert=True); return _set(ctx, MENU)
+        await _edit(q, category_text(_c), category_kb(_c)); return _set(ctx, MENU)
+    if parts[0] == "acat_toggle" and len(parts) == 2:
+        _c = store.get_category(parts[1])
+        if _c:
+            store.set_category_active(_c["id"], not _c.get("active"))
+            _c = store.get_category(_c["id"])
+            await q.answer("✅ Категория видна в боте" if _c.get("active") else "🚫 Категория скрыта")
+            await _edit(q, category_text(_c), category_kb(_c))
+        return _set(ctx, MENU)
+    if parts[0] == "acat_del" and len(parts) == 2:
+        store.delete_category(parts[1])
+        await q.answer("🗑 Категория удалена (товары остались, без категории)", show_alert=True)
+        await _edit(q, cats_text(), cats_kb()); return _set(ctx, MENU)
+    if parts[0] == "acat_rename" and len(parts) == 2:
+        ctx.user_data["pending"] = {"action": "cat_rename", "cat_id": parts[1]}
+        _c = store.get_category(parts[1])
+        await _edit(q, f"✏️ <b>Переименовать категорию</b>\nСейчас: <b>{_esc(_c['name']) if _c else ''}</b>\nВведи новое название одним сообщением:\n<i>/cancel — отмена</i>")
+        return _set(ctx, EDIT_FIELD)
+    if data == "acat_add":
+        ctx.user_data["pending"] = {"action": "cat_name"}
+        await _edit(q, "🎮 <b>Новая категория</b>\n\nВведи название одним сообщением:\nПример: <code>Standoff 2</code> или <code>Читы Roblox</code>\n<i>/cancel — отмена</i>")
+        return _set(ctx, EDIT_FIELD)
+    if parts[0] == "acat_kind" and len(parts) == 2:
+        _nm = (ctx.user_data.get("pending") or {}).get("cat_name", "Новая категория")
+        _c = store.create_category(_nm, parts[1])
+        ctx.user_data["pending"] = {}
+        await q.answer("✅ Категория создана")
+        await _edit(q, cats_text(), cats_kb()); return _set(ctx, MENU)
+    if parts[0] == "acat_pick" and len(parts) == 2:
+        try: _cid = int(parts[1])
+        except Exception: return _set(ctx, ADD_PLATFORM)
+        _c = store.get_category(_cid)
+        if not _c: return _set(ctx, ADD_PLATFORM)
+        _new = (ctx.user_data.get("pending") or {}).setdefault("new", {})
+        _new["category_id"] = _cid
+        if _c.get("kind") == "games":
+            await _edit(q, f"🎮 <b>{_esc(_c['name'])}</b> — для какого устройства товар?",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🤖 Android", callback_data="acat_dev|android")],
+                    [InlineKeyboardButton("🍎 iOS", callback_data="acat_dev|ios")]]))
+            return _set(ctx, ADD_PLATFORM)
+        _new["platform"] = f"cat_{_cid}"
+        await _edit(q, "Шаг 4/5. Введи ОПИСАНИЕ товара (или - чтобы пропустить):\n<i>/cancel — отмена</i>")
+        return _set(ctx, ADD_DESC)
+    if parts[0] == "acat_dev" and len(parts) == 2:
+        _new = (ctx.user_data.get("pending") or {}).setdefault("new", {})
+        _new["platform"] = parts[1]
+        await _edit(q, "Шаг 4/5. Введи ОПИСАНИЕ товара (или - чтобы пропустить):\n<i>/cancel — отмена</i>")
+        return _set(ctx, ADD_DESC)
+    if parts[0] == "aprod_cat" and len(parts) == 2:
+        _p = store.get_product(parts[1])
+        if not _p: return _set(ctx, PROD_FIELD)
+        _kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton(f"{_esc(c['name'])[:36]}", callback_data=f"aprod_catset|{parts[1]}|{c['id']}")]
+             for c in store.list_categories()]
+            + [[InlineKeyboardButton("↩ К товару", callback_data=f"aprod_view|{parts[1]}")]])
+        await _edit(q, f"🎮 <b>Категория товара «{_esc(_p['name'])}»</b> — выбери новую категорию 👇", _kb)
+        return _set(ctx, PROD_FIELD)
+    if parts[0] == "aprod_catset" and len(parts) == 3:
+        _code, _cid = parts[1], parts[2]
+        _c = store.get_category(_cid); _p = store.get_product(_code)
+        if not _c or not _p: return _set(ctx, PROD_FIELD)
+        if _c.get("kind") == "games":
+            await _edit(q, f"🎮 <b>{_esc(_c['name'])}</b> — устройство товара?",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🤖 Android", callback_data=f"aprod_catdev|{_code}|{_cid}|android")],
+                    [InlineKeyboardButton("🍎 iOS", callback_data=f"aprod_catdev|{_code}|{_cid}|ios")],
+                    [InlineKeyboardButton("↩ К товару", callback_data=f"aprod_view|{_code}")]]))
+            return _set(ctx, PROD_FIELD)
+        store.save_product(_p["code"], _p["name"], f"cat_{_cid}", _p.get("description") or "", _p["prices"], _p["active"], category_id=_c["id"])
+        await q.answer("✅ Категория обновлена")
+        _p = store.get_product(_code)
+        await _edit(q, product_text(_p), product_kb(_p), photo=_banner_for_product(_p))
+        return _set(ctx, PROD_FIELD)
+    if parts[0] == "aprod_catdev" and len(parts) == 4:
+        _code, _cid, _plat = parts[1], parts[2], parts[3]
+        _p = store.get_product(_code)
+        if _p:
+            store.save_product(_p["code"], _p["name"], _plat, _p.get("description") or "", _p["prices"], _p["active"], category_id=int(_cid))
+            await q.answer("✅ Категория обновлена")
+            _p = store.get_product(_code)
+            await _edit(q, product_text(_p), product_kb(_p), photo=_banner_for_product(_p))
+        return _set(ctx, PROD_FIELD)
+    if parts[0] == "aprod_files" and len(parts) == 2:
+        _p = store.get_product(parts[1])
+        if not _p: return _set(ctx, PROD_FIELD)
+        await _edit(q, product_files_text(_p), product_files_kb(_p)); return _set(ctx, PROD_FIELD)
+    if parts[0] == "pfile_del" and len(parts) == 3:
+        store.remove_product_file(parts[1], parts[2])
+        await q.answer("🗑 Файл убран", show_alert=True)
+        _p = store.get_product(parts[1])
+        if _p: await _edit(q, product_files_text(_p), product_files_kb(_p))
+        return _set(ctx, PROD_FIELD)
     if data == "adm_stats":
-        s = store.stats()
+        s = store.stats(); e = store.stats_ext()
+        _top = "\n".join(f"• {_esc(n)} — {c} зак." for n, c in e["top"]) or "—"
         await _edit(q, f"📊 <b>Статистика</b>\n\n🧾 Заказов: {s['orders_total']} (новых {s['orders_new']})\n"
-                       f"💰 Выручка: {s['revenue']} ₽\n📦 Товаров: {s['products']}\n👤 Пользователей: {s['users']}",
+                       f"💰 Выручка всего: {s['revenue']} ₽ · за 7 дней: <b>{e['revenue_7d']} ₽</b>\n"
+                       f"👥 Покупателей: {e['buyers']} · Пользователей бота: {s['users']}\n📦 Товаров: {s['products']}\n"
+                       f"🏆 Топ товаров:\n{_top}",
                     InlineKeyboardMarkup([[InlineKeyboardButton("↩ В админку", callback_data="adm_menu")]]))
         return _set(ctx, MENU)
     if data == "adm_settings":
@@ -698,6 +949,7 @@ async def route(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "name": f"✏️ Новое НАЗВАНИЕ товара:\nСейчас: <b>{_esc(p['name'])}</b>",
             "desc": f"✏️ Новое ОПИСАНИЕ товара (или - для пустого):\nСейчас: {_esc(p.get('description') or '—')}",
             "prices": "💰 <b>Цены товара</b> — построчно: срок = цена\nПример:\n<code>7 дней = 170\n30 дней = 450</code>",
+            "install": f"📖 <b>Инструкция по установке</b> — придёт покупателю вместе с файлом товара:\\nСейчас: {_esc((p.get('install_text') or '— пусто —')[:300])}",
         }
         await _edit(q, prompts.get(field, "Введи новое значение:") + "\n<i>/cancel — отмена</i>")
         return _set(ctx, EDIT_PRICES if field == "prices" else EDIT_FIELD)
@@ -897,12 +1149,12 @@ async def file_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not file_id or not code:
         await _say(update, "⚠️ Это не файл. Отправь файл кнопкой 📎 («Файл»/документ) следующим сообщением, или /cancel.")
         return _set(ctx, FILE_INPUT)
-    store.set_product_file(code, file_id, file_type, file_name)
+    store.add_product_file(code, file_id, file_type, file_name)
     ctx.user_data["pending"] = {}
     p = store.get_product(code)
-    await _say(update, f"✅ <b>Файл прикреплён к товару!</b>\nИмя: {_esc(file_name)}\n"
-                       f"Покупатель получит его при выдаче заказа (статус «✅ Выдан» или кнопка «📤 Отправить файл»).\n\n"
-                       + product_text(p), product_kb(p), photo=_banner_for_product(p))
+    await _say(update, f"✅ <b>Файл добавлен!</b> ({_esc(file_name)})\n"
+                       f"Всего файлов у товара: {len(store.get_product_files(p))}. Можно добавить ещё — все уйдут покупателю при выдаче.\n\n"
+                       + product_files_text(p), product_files_kb(p))
     return _set(ctx, PROD_FIELD)
 
 # ---------- текстовый ввод (добавление / правки / настройки / пароль) ----------
@@ -988,6 +1240,31 @@ async def handle_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await _say(update, f"📣 <b>Предпросмотр рассылки</b> — получат: <b>{len(_recipients)}</b> чел.\n\n{text}\n\nОтправляем?", _kb)
         return _set(ctx, MENU)
 
+    if action == "cat_name":
+        _nm = text[:40].strip()
+        if not _nm:
+            await _say(update, "⚠️ Введи название категории одним сообщением:")
+            return _set(ctx, EDIT_FIELD)
+        pend["action"] = "cat_kind"; pend["cat_name"] = _nm
+        ctx.user_data["pending"] = pend
+        await _say(update, f"🎮 Категория: <b>{_esc(_nm)}</b>\nКакая это категория?",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("🎮 Игра (Android / iOS)", callback_data="acat_kind|games")],
+                [InlineKeyboardButton("📂 Обычный раздел (список товаров)", callback_data="acat_kind|direct")]]))
+        return _set(ctx, MENU)
+
+    if action == "cat_rename":
+        _cid = pend.get("cat_id")
+        _nm = text[:40].strip()
+        if _nm: store.rename_category(_cid, _nm)
+        ctx.user_data["pending"] = {}
+        _c = store.get_category(_cid)
+        if _c:
+            await _say(update, "✅ <b>Категория переименована!</b>\n\n" + category_text(_c), category_kb(_c))
+        else:
+            await _say(update, cats_text(), cats_kb())
+        return _set(ctx, MENU)
+
     if action == "banner":
         await _say(update, "⚠️ Нужна именно КАРТИНКА. Отправь баннер фото следующим сообщением, или /cancel.")
         return _set(ctx, BANNER_INPUT)
@@ -1011,7 +1288,7 @@ async def handle_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return _set(ctx, ADD_NAME)
         if "name" not in new:
             new["name"] = text[:80]
-            await _say(update, "Шаг 3/5. В какой раздел положить товар? 👇", platform_add_kb())
+            await _say(update, "Шаг 3/5. В какую игру/раздел положить товар? 👇\n(новые игры добавляются в 🎮 Категории игр)", category_pick_kb())
             return _set(ctx, ADD_PLATFORM)
         if "platform" in new and "description" not in new:
             new["description"] = "" if text == "-" else text[:2000]
@@ -1022,7 +1299,7 @@ async def handle_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 await _say(update, f"⚠️ {e}"); return _set(ctx, ADD_PRICES)
             p = store.save_product(new["code"], new["name"], new.get("platform", "android"),
-                                   new.get("description", ""), prices, True)
+                                   new.get("description", ""), prices, True, category_id=new.get("category_id"))
             ctx.user_data["pending"] = {}
             await _say(update, "✅ <b>Товар добавлен и уже в боте!</b>\n\n" + product_text(p), product_kb(p), photo=_banner_for_product(p))
             return _set(ctx, PROD_FIELD)
@@ -1035,6 +1312,7 @@ async def handle_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return _set(ctx, MENU)
         field = pend.get("field")
         name, desc, prices = p["name"], p.get("description") or "", p["prices"]
+        install_text = None
         if field == "name":
             if not text: await _say(update, "Название не может быть пустым:"); return _set(ctx, EDIT_FIELD)
             name = text[:80]
@@ -1044,11 +1322,24 @@ async def handle_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             try: prices = parse_prices(text)
             except Exception as e:
                 await _say(update, f"⚠️ {e}"); return _set(ctx, EDIT_PRICES)
-        store.save_product(p["code"], name, p["platform"], desc, prices, p["active"])
+        elif field == "install":
+            install_text = "" if text == "-" else text[:2000]
+        store.save_product(p["code"], name, p["platform"], desc, prices, p["active"], install_text=install_text)
         ctx.user_data["pending"] = {}
         p = store.get_product(p["code"])
         await _say(update, "✅ <b>Сохранено!</b>\n\n" + product_text(p), product_kb(p), photo=_banner_for_product(p))
         return _set(ctx, PROD_FIELD)
+
+    if action in ("platega_mid", "platega_secret"):
+        _key = "platega_merchant_id" if action == "platega_mid" else "platega_secret"
+        _val = "" if text == "-" else str(text).strip()
+        store.set_setting(_key, _val)
+        ctx.user_data["pending"] = {}
+        if action == "platega_secret":
+            try: await update.effective_message.delete()
+            except Exception: pass
+        await _say(update, "✅ <b>Сохранено!</b>\n\n" + platega_text(), platega_kb(), photo="catalog.jpg")
+        return _set(ctx, SETTINGS)
 
     if action == "setting":
         key = pend.get("key")

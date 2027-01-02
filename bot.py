@@ -6,7 +6,8 @@ Z CHAT — Telegram магазин-бот + веб-админка с парол�
 без перезапуска и без правки кода.
 Запуск:  python bot.py     (BOT_TOKEN, ADMIN_ID, ADMIN_PASSWORD — переменные окружения)
 """
-import asyncio, html, logging, os, threading, time
+import asyncio, html, json, logging, os, threading, time
+from types import SimpleNamespace
 from telegram import (
     InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
     ReplyKeyboardMarkup, InputMediaPhoto, Update,
@@ -16,7 +17,7 @@ from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler,
     ContextTypes, MessageHandler, filters,
 )
-import config, store, doccheck
+import config, store, doccheck, platega
 import admin_web, admin_tg
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -37,12 +38,18 @@ def main_reply_kb():
     ], resize_keyboard=True)
 
 def catalog_kb():
-    rows = [[InlineKeyboardButton("🖼  Читы Pubg Mobile", callback_data="cat_cheats")]]
-    for p in store.list_products(active_only=True):
-        if p["platform"] in ("gmail", "cert"):
-            rows.append([InlineKeyboardButton(
-                f"{PLATFORM_EMOJI.get(p['platform'],'🛒')}  {p['name'].upper()[:36]}",
-                callback_data=f"prod_{p['code']}")])
+    rows = []
+    for cat in store.list_categories(active_only=True):
+        rows.append([InlineKeyboardButton(f"{cat['name'][:42]}", callback_data=f"cat_{cat['id']}")])
+    if not rows:
+        rows.append([InlineKeyboardButton("🔜  Скоро", callback_data="back_main")])
+    return InlineKeyboardMarkup(rows)
+
+def category_kb(cat_id):
+    rows = []
+    for p in store.products_by_category(cat_id, active_only=True):
+        rows.append([InlineKeyboardButton(f"🎮  {p['name'][:36]}", callback_data=f"prod_{p['code']}")])
+    rows.append([InlineKeyboardButton("↩  Назад", callback_data="back_main")])
     return InlineKeyboardMarkup(rows)
 
 def device_kb():
@@ -52,9 +59,11 @@ def device_kb():
         [InlineKeyboardButton("↩  Назад", callback_data="back_main")],
     ])
 
-def platform_kb(platform):
+def platform_kb(platform, cat_id=None):
     rows = []
-    for p in store.products_by_platform(platform):
+    _prods = (store.products_by_category_platform(cat_id, platform) if cat_id
+              else store.products_by_platform(platform))
+    for p in _prods:
         rows.append([InlineKeyboardButton(f"🎮  {p['name'][:36]}", callback_data=f"prod_{p['code']}")])
     if platform == "ios":
         cert_url = store.get_setting("cert_url")
@@ -166,10 +175,10 @@ async def show_catalog(target, prefix=None):
     await show_photo(target, "catalog.jpg", config.TEXT_CATALOG, catalog_kb(), prefix)
 async def show_device(target):
     await show_photo(target, "device.jpg", config.TEXT_DEVICE, device_kb())
-async def show_android(target):
-    await show_photo(target, "android.jpg", store.get_setting("text_android") or config.TEXT_ANDROID, platform_kb("android"))
-async def show_ios(target):
-    await show_photo(target, "ios.jpg", store.get_setting("text_ios") or config.TEXT_IOS, platform_kb("ios"))
+async def show_android(target, cat_id=None):
+    await show_photo(target, "android.jpg", store.get_setting("text_android") or config.TEXT_ANDROID, platform_kb("android", cat_id))
+async def show_ios(target, cat_id=None):
+    await show_photo(target, "ios.jpg", store.get_setting("text_ios") or config.TEXT_IOS, platform_kb("ios", cat_id))
 
 # ---------- обычные команды ----------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -450,12 +459,18 @@ async def proof_text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "base_price": _base, "promo": _promo["code"], "promo_percent": _pct,
             "files": [], "created": time.time()}
         _pay = store.get_setting("payment_text") or config.PAYMENT_TEXT
+        _kb = None
+        if platega.is_enabled():
+            _kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton(f"💳 Оплатить {_price} ₽ автоматически", callback_data=f"paypl|{_pw['code']}|{_pw['period']}")],
+                [InlineKeyboardButton("🧾 ИЛИ по реквизитам и прислать чек", callback_data=f"paid|{_pw['code']}|{_pw['period']}")],
+            ])
         await update.effective_message.reply_text(
             f"🏷 <b>Промокод применён: −{_pct}%!</b>\n"
             f"{html.escape(_prod['name'])} ({html.escape(_pw['period'])}): {html.escape(str(_base))} → <b>{_price} ₽</b>\n\n"
             f"{_pay}\n\n"
-            f"Оплати <b>{_price} ₽</b> и отправь сюда чек <b>документом</b> (📎 → «Файл») — заказ сразу уйдёт админу на проверку.",
-            parse_mode=ParseMode.HTML)
+            f"Оплати <b>{_price} ₽</b> кнопкой ниже — или по реквизитам и отправь сюда чек <b>документом</b> (📎 → «Файл»).",
+            parse_mode=ParseMode.HTML, reply_markup=_kb)
         return
     # покупатель пишет в поддержку следующим сообщением
     if ctx.user_data.get("support_wait"):
@@ -530,7 +545,7 @@ async def callbacks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     data = q.data or ""
     store.save_user(u)
     # любая кнопка магазина (кроме самого чека) отменяет ожидание чека
-    if data != "proof_done" and not data.startswith("paid|") and not data.startswith("adm_") and not data.startswith("aprod_") and not data.startswith("aorder_") and not data.startswith("aplatform|") and not data.startswith("aset_") and not data.startswith("abanner_"):
+    if data != "proof_done" and not data.startswith("paid|") and not data.startswith("paypl|") and not data.startswith("plcheck|") and not data.startswith("adm_") and not data.startswith("aprod_") and not data.startswith("aorder_") and not data.startswith("aplatform|") and not data.startswith("aset_") and not data.startswith("abanner_"):
         ctx.user_data.pop("pending_proof", None)
 
     # поддержка: sup_reply/sup_close — только админ; sup_write — покупатель дописывает
@@ -594,15 +609,29 @@ async def callbacks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "back_main":
+        ctx.user_data.pop("shop_cat", None)
         await show_catalog(q)
     elif data == "back_dev":
         await show_device(q)
     elif data == "cat_cheats":
         await show_device(q)
+    elif data.startswith("cat_"):
+        try: _cid = int(data[4:])
+        except Exception:
+            await show_device(q); return
+        _cat = store.get_category(_cid)
+        if not _cat or not _cat.get("active"):
+            await q.answer("Раздел недоступен", show_alert=True); return
+        ctx.user_data["shop_cat"] = _cid
+        if _cat.get("kind") == "games":
+            await show_device(q)
+        else:
+            await show_photo(q, "catalog.jpg",
+                f"{html.escape(_cat['name'])}\n\nВыбери товар 👇", category_kb(_cid))
     elif data == "dev_android":
-        await show_android(q)
+        await show_android(q, ctx.user_data.get("shop_cat"))
     elif data == "dev_ios":
-        await show_ios(q)
+        await show_ios(q, ctx.user_data.get("shop_cat"))
     elif data.startswith("prod_"):
         code = data[5:]
         p = store.get_product(code)
@@ -610,21 +639,107 @@ async def callbacks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await q.answer("Товар недоступен", show_alert=True); return
         prices = "\n".join(f"• {per} — <b>{price} ₽</b>" for per, price in p["prices"].items())
         desc = p.get("description") or f"{PLATFORM_EMOJI.get(p['platform'],'🛒')} <b>{p['name']}</b>"
-        await show_photo(q, "catalog.jpg", f"{desc}\n\n<b>Цены:</b>\n{prices}\n\nВыбери срок 👇", product_kb(code, p))
+        _avg, _cnt = store.product_rating(code)
+        _rate_line = f"\n⭐ Рейтинг: <b>{_avg}</b> ({_cnt} отзывов)\n" if _cnt else ""
+        await show_photo(q, "catalog.jpg", f"{desc}\n{_rate_line}\n<b>Цены:</b>\n{prices}\n\nВыбери срок 👇", product_kb(code, p))
     elif data.startswith("buy|"):
         try: _, code, period = data.split("|", 2)
         except ValueError: return
         p = store.get_product(code)
         if not p or not p["active"] or period not in p["prices"]: return
         price = p["prices"][period]
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ Я оплатил — отправить чек", callback_data=f"paid|{code}|{period}")],
-            [InlineKeyboardButton("🏷 Ввести промокод", callback_data=f"promo|{code}|{period}")],
-            [InlineKeyboardButton("↩ Назад", callback_data=f"prod_{code}")],
-        ])
+        _rows = []
+        if platega.is_enabled():
+            _rows.append([InlineKeyboardButton("💳 Оплатить автоматически (СБП/карта)", callback_data=f"paypl|{code}|{period}")])
+        _rows.append([InlineKeyboardButton("✅ Я оплатил — отправить чек", callback_data=f"paid|{code}|{period}")])
+        _rows.append([InlineKeyboardButton("🏷 Ввести промокод", callback_data=f"promo|{code}|{period}")])
+        _rows.append([InlineKeyboardButton("↩ Назад", callback_data=f"prod_{code}")])
+        kb = InlineKeyboardMarkup(_rows)
         payment = store.get_setting("payment_text") or config.PAYMENT_TEXT
         await show_payment(q,
                          f"🛒 <b>{p['name']}</b> — {period}: <b>{price} ₽</b>\n\n{payment}", kb)
+    elif data.startswith("paypl|"):
+        # Platega: персональная многоразовая ссылка покупателя под товар/срок/сумму.
+        try: _, code, period = data.split("|", 2)
+        except ValueError: return
+        p = store.get_product(code)
+        if not p or not p["active"] or period not in p["prices"]: return
+        if not platega.is_enabled():
+            await q.answer("🚫 Автооплата сейчас выключена. Оплати по реквизитам и пришли чек.", show_alert=True); return
+        price = int(p["prices"][period]); promo = ""
+        _pend0 = ctx.user_data.get("pending_proof") or {}
+        if _pend0.get("code") == code and _pend0.get("period") == period and _pend0.get("promo"):
+            price = int(_pend0.get("price", price)); promo = _pend0.get("promo") or ""
+        payload = platega.make_payload(u.id, code, period, price, promo)
+        link = store.get_platega_link(u.id, code, period, price)
+        if not link:
+            try:
+                resp = await asyncio.to_thread(
+                    platega.create_reusable_link,
+                    f"Z CHAT: {p['name']} ({period})",
+                    f"{p['name']} — {period}, {price} ₽ (Z CHAT)",
+                    price, payload)
+            except Exception as e:
+                log.warning("platega create link uid=%s code=%s: %s", u.id, code, e)
+                await q.answer("⚠️ Автооплата временно недоступна. Оплати по реквизитам выше и нажми «Я оплатил — отправить чек».", show_alert=True)
+                return
+            store.save_platega_link(u.id, u.username or "", code, period, price, payload, resp["id"], resp["url"])
+            link = store.get_platega_link(u.id, code, period, price)
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("💳 Перейти к оплате ↗", url=link["url"])],
+            [InlineKeyboardButton("🔄 Проверить оплату", callback_data=f"plcheck|{link['id']}")],
+            [InlineKeyboardButton("🧾 Оплатить по реквизитам и прислать чек", callback_data=f"paid|{code}|{period}")],
+            [InlineKeyboardButton("↩ Назад", callback_data=f"prod_{code}")],
+        ])
+        _promo_line = f"\n🏷 Промокод применён: цена уже со скидкой — {price} ₽" if promo else ""
+        _auto_line = ("После оплаты бот сам подтвердит платёж и пришлёт файл товара — чек присылать не нужно."
+                      if platega.auto_deliver() else
+                      "После оплаты система подтвердит платёж, а файл пришлёт админ после проверки.")
+        await show_photo(q, "catalog.jpg",
+            f"💳 <b>Автооплата Platega</b>\n\n"
+            f"🛒 {html.escape(p['name'])} ({html.escape(period)})\n"
+            f"💰 К оплате: <b>{price} ₽</b>{_promo_line}\n\n"
+            f"Нажми «Перейти к оплате» и оплати СБП или картой на странице Platega.\n"
+            f"{_auto_line}\n"
+            f"Если сразу не подтвердилось — нажми «🔄 Проверить оплату».\n"
+            f"🔁 Ссылка многоразовая: этой же ссылкой можно платить повторно при продлении.\n\n"
+            f"Передумал? Нажми «🔍 Каталог» внизу.", kb)
+    elif data.startswith("plcheck|"):
+        # Ручная проверка оплаты по многоразовой ссылке (если webhook задержался).
+        try: _lid = int(data.split("|", 1)[1])
+        except Exception: return
+        link = store.get_platega_link_by_db(_lid)
+        if not link or int(link["user_id"]) != u.id:
+            await q.answer("Ссылка оплаты не найдена", show_alert=True); return
+        try:
+            txs = await asyncio.to_thread(platega.list_link_transactions, link["link_id"])
+        except Exception as e:
+            log.warning("platega list tx link=%s: %s", link.get("link_id"), e)
+            await q.answer("⚠️ Platega временно недоступна. Подожди минуту и нажми ещё раз.", show_alert=True); return
+        for tx in txs:
+            if platega.status_of(tx) != "CONFIRMED":
+                continue
+            _pid = platega.payment_id_of(tx)
+            _existing = store.order_by_platega_payment(_pid)
+            if _existing:
+                await q.answer(f"✅ Заказ #{_existing['id']} уже оплачен!", show_alert=True); return
+            data2 = dict(tx)
+            data2.setdefault("payload", link.get("payload") or "")
+            data2.setdefault("paymentLinkId", link["link_id"])
+            order = _process_platega_sync(data2, recheck=False)
+            if order:
+                await _announce_platega(order)
+                await q.answer("✅ Оплата подтверждена!", show_alert=True)
+                try:
+                    await q.edit_message_text(
+                        f"✅ <b>Оплата подтверждена!</b>\nЗаказ #{order['id']} — {html.escape(str(order.get('product') or ''))} ({html.escape(str(order.get('period') or ''))}), {order.get('price')} ₽\n"
+                        f"Файл товара уже летит следом 👇" if order.get("status") == "done" else
+                        f"✅ <b>Оплата подтверждена!</b>\nЗаказ #{order['id']}\nАдмин скоро отправит файл товара 👇",
+                        parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+                return
+        await q.answer("⏳ Оплата ещё не подтверждена. Если уже оплатил — подожди минуту и нажми «Проверить оплату» ещё раз.", show_alert=True)
     elif data.startswith("paid|"):
         # НЕ создаём заказ сразу: сначала покупатель обязан прислать чек (скрин/документ)
         try: _, code, period = data.split("|", 2)
@@ -650,6 +765,20 @@ async def callbacks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"Файл товара придёт только после того, как админ проверит поступление денег.\n"
             f"Передумал? Нажми «🔍 Каталог» внизу.",
             None)
+    elif data.startswith("rate|"):
+        try: _, _oid_s, _stars_s = data.split("|", 2); _oid = int(_oid_s); _stars = int(_stars_s)
+        except Exception: return
+        _o = store.get_order(_oid)
+        if not _o or _o.get("user_id") != u.id:
+            await q.answer("Заказ не найден", show_alert=True); return
+        if not (1 <= _stars <= 5): return
+        _new = store.add_review(_oid, u.id, _o.get("product_code") or "", _stars)
+        await q.answer("⭐ Спасибо за оценку!", show_alert=True)
+        try:
+            await q.edit_message_text(
+                f"⭐ Спасибо! Твоя оценка: <b>{_stars}★</b>" + ("" if _new else "\n(оценка уже была учтена)"),
+                parse_mode=ParseMode.HTML)
+        except Exception: pass
     elif data.startswith("promo|"):
         try: _, code, period = data.split("|", 2)
         except ValueError: return
@@ -704,6 +833,108 @@ async def callbacks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             try: await q.edit_message_caption(caption=_txt, parse_mode=ParseMode.HTML, reply_markup=kb)
             except Exception: await q.message.reply_text("✅ Чек отправлен на проверку! Файл придёт после подтверждения оплаты.", reply_markup=kb)
 
+# ---------- Platega: обработка подтверждённых платежей ----------
+def _process_platega_sync(data, recheck=True):
+    """Синхронная (без Telegram) часть: по данным webhook/API создаёт заказ один раз на платёж.
+
+    Возвращает новый заказ (dict) только при первой обработке, иначе None.
+    data: {id, status, amount, currency, payload?, paymentLinkId?} от Platega.
+    """
+    if not isinstance(data, dict):
+        return None
+    pid = platega.payment_id_of(data)
+    if not pid:
+        return None
+    status = platega.status_of(data)
+    if status and status != "CONFIRMED":
+        return None
+    link_provider = str(data.get("paymentLinkId") or data.get("payment_link_id") or data.get("linkId") or "")
+    link = store.get_platega_link_by_provider(link_provider) if link_provider else None
+    parsed = platega.parse_payload(data.get("payload") or "")
+    promo = ""
+    if link:
+        uid = int(link["user_id"]); code = link["product_code"]; period = link["period"]
+        expected = int(link["amount"])
+        if parsed and parsed.get("user_id") == uid and parsed.get("price") == expected:
+            promo = parsed.get("promo") or ""
+    elif parsed:
+        uid = parsed["user_id"]; code = parsed["code"]; period = parsed["period"]
+        expected = int(parsed["price"]); promo = parsed.get("promo") or ""
+    else:
+        log.warning("platega: платёж %s без payload и без известной ссылки — пропуск", pid)
+        return None
+    paid = platega.amount_of(data)
+    if paid is not None and round(paid) != expected:
+        log.warning("platega: платёж %s сумма %s != ожидаемой %s — пропуск", pid, paid, expected)
+        return None
+    p = store.get_product(code)
+    if not p:
+        log.warning("platega: платёж %s товар %s не найден — пропуск", pid, code)
+        return None
+    if recheck and link_provider and platega.configured():
+        # перепроверка по API (страховка): ищем этот платёж в транзакциях ссылки
+        try:
+            txs = platega.list_link_transactions(link_provider)
+            tx = next((t for t in txs if platega.payment_id_of(t) == pid), None)
+            if tx is not None:
+                if platega.status_of(tx) != "CONFIRMED":
+                    return None
+                tx_amt = platega.amount_of(tx)
+                if tx_amt is not None and round(tx_amt) != expected:
+                    log.warning("platega: API сумма платежа %s=%s != %s — пропуск", pid, tx_amt, expected)
+                    return None
+        except Exception as e:
+            log.warning("platega recheck %s: %s (обрабатываю по webhook)", pid, e)
+    if store.order_by_platega_payment(pid):
+        return None
+    claimed, _row = store.claim_platega_payment(
+        pid, (link or {}).get("id", 0), uid, code, period, expected,
+        json.dumps(data, ensure_ascii=False) if isinstance(data, dict) else "")
+    if not claimed:
+        return None
+    uobj = SimpleNamespace(id=uid, username=(link or {}).get("username", "") or "")
+    oid = store.save_order(uobj, p["name"], period, expected, code=code,
+                           promo=promo or None, pay_method="platega",
+                           platega_payment_id=pid, platega_link_id=link_provider)
+    if promo:
+        try: store.use_promo(promo)
+        except Exception: pass
+    store.set_platega_payment_order(pid, oid)
+    target = "done" if platega.auto_deliver() else "paid"
+    order = store.set_order_status(oid, target)
+    if order is not None:
+        order.setdefault("id", oid)
+    return order
+
+async def _announce_platega(order):
+    """После обработки платежа: выдача/уведомление покупателю + сообщение админу."""
+    if not order:
+        return
+    await _send_status(order)
+    if config.ADMIN_ID:
+        try:
+            _p = store.get_product(order.get("product_code") or "")
+            _has_file = bool(store.get_product_files(_p)) if _p else False
+            if order.get("status") == "done":
+                _line = ("📤 Файл отправлен покупателю автоматически." if _has_file
+                         else "⚠️ Файл к товару не прикреплён — отправь товар вручную из /admin (заказ уже «Выдан»).")
+            else:
+                _line = "Заказ помечен «💰 Оплачен»: в /admin нажми «✅ Выдан», чтобы отправить файл."
+            await _LOOP["bot"].send_message(int(config.ADMIN_ID),
+                f"💳 <b>Platega: оплата подтверждена!</b>\n"
+                f"🧾 Заказ #{order['id']} • @{order.get('username') or order.get('user_id')} (id {order.get('user_id')})\n"
+                f"📦 {html.escape(str(order.get('product') or ''))} ({html.escape(str(order.get('period') or ''))}) — {order.get('price')} ₽\n"
+                f"🔑 Платёж Platega: {order.get('platega_payment_id') or ''}\n{_line}",
+                parse_mode=ParseMode.HTML)
+        except Exception as e:
+            log.warning("platega admin notify: %s", e)
+
+def _notify_platega(order):
+    """Вызывается из потока веб-сервера после webhook Platega."""
+    loop = _LOOP.get("loop")
+    if loop and order:
+        asyncio.run_coroutine_threadsafe(_announce_platega(order), loop)
+
 # ---------- уведомления из веб-админки ----------
 _LOOP = {}
 
@@ -729,23 +960,62 @@ def _notify_status(order):
         asyncio.run_coroutine_threadsafe(_send_status(order), loop)
 
 async def _reminder_loop(application):
-    """Каждую минуту проверяем новые заказы: если заказ висит без проверки >= 5 минут —
-    пингуем админа, и дальше каждые 5 минут, пока заказ не переведут из статуса «новый»."""
+    """Каждую минуту:
+    1) заказы «🆕 Новый» старше 5 мин — пинг админу каждые 5 мин до обработки;
+    2) подписки, истекающие в ближайшие 24 часа — напоминание покупателю с кнопкой продления;
+    3) брошенная оплата (начал, но 30 мин не прислал документ) — пинг покупателю один раз."""
     last_sent = {}
     while True:
         await asyncio.sleep(60)
         try:
-            if not config.ADMIN_ID: continue
-            for o in store.orders_waiting(300):
-                oid = o["id"]
-                now = time.time()
-                if now - last_sent.get(oid, 0) < 300: continue
-                last_sent[oid] = now
-                await application.bot.send_message(int(config.ADMIN_ID),
-                    f"⏰ <b>Заказ #{oid} ждёт проверки уже {o.get('age_minutes', 5)} мин!</b>\n"
-                    f"@{o.get('username') or o.get('user_id')} — {o.get('product')} ({o.get('period')}) {o.get('price')} ₽\n"
-                    f"Зайди в /admin → 🧾 Заказы → проверь чек. Напоминаю каждые 5 минут, пока не обработаешь.",
-                    parse_mode=ParseMode.HTML)
+            # 1) напоминания админу о непроверенных заказах
+            if config.ADMIN_ID:
+                for o in store.orders_waiting(300):
+                    oid = o["id"]
+                    now = time.time()
+                    if now - last_sent.get(oid, 0) < 300: continue
+                    last_sent[oid] = now
+                    await application.bot.send_message(int(config.ADMIN_ID),
+                        f"⏰ <b>Заказ #{oid} ждёт проверки уже {o.get('age_minutes', 5)} мин!</b>\n"
+                        f"@{o.get('username') or o.get('user_id')} — {o.get('product')} ({o.get('period')}) {o.get('price')} ₽\n"
+                        f"Зайди в /admin → 🧾 Заказы → проверь чек. Напоминаю каждые 5 минут, пока не обработаешь.",
+                        parse_mode=ParseMode.HTML)
+            # 2) истекающие подписки -> покупателю
+            for o in store.subscriptions_due(24):
+                _kb = None
+                if o.get("product_code"):
+                    _kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔁 Продлить подписку",
+                        callback_data=f"prod_{o['product_code']}")]])
+                try:
+                    await application.bot.send_message(o["user_id"],
+                        f"⏰ <b>Подписка по заказу #{o['id']} скоро закончится!</b>\n"
+                        f"{o.get('product')} ({o.get('period')}) — доступ до {str(o.get('expires_at_dt', ''))[:10]}.\n"
+                        f"Продли заранее, чтобы не потерять доступ 👇",
+                        parse_mode=ParseMode.HTML, reply_markup=_kb)
+                except Exception:
+                    pass
+                store.mark_sub_reminded(o["id"])
+            # 3) брошенная оплата -> покупателю (один раз)
+            try:
+                for _uid, _ud in list(application.user_data.items()):
+                    _pend = _ud.get("pending_proof") if hasattr(_ud, "get") else None
+                    if not _pend or _pend.get("reminded"): continue
+                    if time.time() - float(_pend.get("created", 0) or 0) < 1800: continue
+                    _pend["reminded"] = True
+                    _prod = store.get_product(_pend.get("code") or "")
+                    _name = _prod["name"] if _prod else "товар"
+                    if _pend.get("order_id"):
+                        _txt = (f"🧾 По заказу <b>#{_pend['order_id']}</b> всё ещё ждём правильный чек-документ.\n"
+                                f"Пришли его в бота (📎 → «Файл»), чтобы завершить заказ.")
+                    else:
+                        _txt = (f"🧾 Ты начал оплату: <b>{html.escape(str(_name))}</b> ({html.escape(str(_pend.get('period', '')))}) — {html.escape(str(_pend.get('price', '')))} ₽\n"
+                                f"Осталось только прислать чек-документ (📎 → «Файл»). Передумал — «🔍 Каталог» внизу.")
+                    try:
+                        await application.bot.send_message(_uid, _txt, parse_mode=ParseMode.HTML)
+                    except Exception:
+                        pass
+            except Exception as e:
+                log.warning("abandoned ping: %s", e)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -755,6 +1025,8 @@ async def _post_init(application):
     _LOOP["loop"] = asyncio.get_running_loop()
     _LOOP["bot"] = application.bot
     admin_web.set_notifier(_notify_status)
+    admin_web.set_platega_handler(_process_platega_sync)
+    admin_web.set_platega_notifier(_notify_platega)
     asyncio.create_task(_reminder_loop(application))
 
 # ---------- запуск ----------

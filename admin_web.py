@@ -4,15 +4,23 @@ import json, os, re, secrets, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-import store
+import store, platega
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 SESSIONS = {}          # token -> expires_at
 ATTEMPTS = {}          # ip -> (count, locked_until)
 NOTIFIER = None         # async fn(order_dict, new_status) — ставит bot.py
+PLATEGA_HANDLER = None  # sync fn(data)->order|None (только БД) — ставит bot.py
+PLATEGA_NOTIFIER = None # fn(order) — уведомление после обработки Platega-платежа
 
 def set_notifier(fn):
     global NOTIFIER; NOTIFIER = fn
+
+def set_platega_handler(fn):
+    global PLATEGA_HANDLER; PLATEGA_HANDLER = fn
+
+def set_platega_notifier(fn):
+    global PLATEGA_NOTIFIER; PLATEGA_NOTIFIER = fn
 
 def _session_ok(headers):
     raw = headers.get("Cookie", "") or ""
@@ -76,9 +84,34 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/platega/callback":
+            return self._platega_callback()
         if path.startswith("/api/"):
             return self._api_post(path)
         return self._send(404, {"error": "not found"})
+
+    def _platega_callback(self):
+        # Webhook Platega: проверяем заголовки X-MerchantId/X-Secret, обрабатываем один раз, отвечаем 200.
+        if not platega.configured():
+            return self._send(503, {"error": "platega not configured"})
+        if not platega.verify_headers(self.headers):
+            return self._send(401, {"error": "bad platega headers"})
+        data = self._body()
+        if not isinstance(data, dict) or not data:
+            return self._send(400, {"error": "bad body"})
+        order = None
+        if PLATEGA_HANDLER:
+            try:
+                order = PLATEGA_HANDLER(data)
+            except Exception:
+                # 500 -> Platega повторит webhook сама
+                return self._send(500, {"error": "processing failed"})
+        if order and PLATEGA_NOTIFIER:
+            try:
+                PLATEGA_NOTIFIER(order)
+            except Exception:
+                pass
+        return self._send(200, {"ok": True})
 
     def do_DELETE(self):
         path = urlparse(self.path).path
