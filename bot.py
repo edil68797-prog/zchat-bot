@@ -35,7 +35,58 @@ def main_reply_kb():
         [KeyboardButton("🔍 Каталог")],
         [KeyboardButton("👤 Профиль"), KeyboardButton("📣 Наш канал")],
         [KeyboardButton("⭐ Отзывы"), KeyboardButton("💬 Тех-поддержка")],
+        [KeyboardButton("📄 Документы")],
     ], resize_keyboard=True)
+
+# ---------- публичные документы (политика/соглашение на сервере бота) ----------
+def _public_base():
+    v = (store.get_setting("public_url") or os.getenv("PUBLIC_BASE_URL")
+         or os.getenv("RENDER_EXTERNAL_URL") or "https://zchat-bot.onrender.com")
+    return str(v).rstrip("/")
+
+def _docs_urls():
+    privacy = store.get_setting("privacy_url") or f"{_public_base()}/privacy"
+    terms = store.get_setting("terms_url") or f"{_public_base()}/terms"
+    return privacy, terms
+
+def _docs_kb():
+    _p, _t = _docs_urls()
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔒 Политика конфиденциальности", url=_p)],
+        [InlineKeyboardButton("📄 Пользовательское соглашение", url=_t)],
+    ])
+
+_DOC_FILES = [("privacy.html", "🔒 Политика конфиденциальности — Z CHAT"),
+              ("terms.html", "📄 Пользовательское соглашение — Z CHAT")]
+
+async def _send_docs(message):
+    """Выдать человеку оба файла документов + кнопку согласия (гейт на /start)."""
+    _p, _t = _docs_urls()
+    for _fname, _cap in _DOC_FILES:
+        _sent = False
+        for _path in (os.path.join(BASE, _fname), os.path.join(IMG, _fname)):
+            if os.path.isfile(_path):
+                try:
+                    with open(_path, "rb") as _f:
+                        await message.reply_document(document=_f.read(), filename=_fname, caption=_cap)
+                    _sent = True
+                except Exception as e:
+                    log.warning("send doc %s: %s", _fname, e)
+                break
+        if not _sent:
+            # файла нет рядом — даём прямую ссылку на документ
+            _url = _p if _fname == "privacy.html" else _t
+            try:
+                await message.reply_text(f"{_cap}\n{_url}")
+            except Exception:
+                pass
+    await message.reply_text(
+        "👆 <b>Прочитай оба документа:</b> политику конфиденциальности и пользовательское соглашение.\n"
+        "Нажимая кнопку ниже, ты подтверждаешь, что прочитал(а) и согласен(на) с ними.\n"
+        f"Также документы всегда открыты по ссылкам: <a href=\"{_p}\">Политика конфиденциальности</a> • <a href=\"{_t}\">Соглашение</a>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Прочитал, согласен!", callback_data="agree")]]))
 
 def catalog_kb():
     rows = []
@@ -43,6 +94,9 @@ def catalog_kb():
         rows.append([InlineKeyboardButton(f"{cat['name'][:42]}", callback_data=f"cat_{cat['id']}")])
     if not rows:
         rows.append([InlineKeyboardButton("🔜  Скоро", callback_data="back_main")])
+    _p, _t = _docs_urls()
+    rows.append([InlineKeyboardButton("🔒 Конфиденциальность", url=_p),
+                 InlineKeyboardButton("📄 Соглашение", url=_t)])
     return InlineKeyboardMarkup(rows)
 
 def category_kb(cat_id):
@@ -185,15 +239,26 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.pop("pending_proof", None)
     ctx.user_data.pop("support_wait", None)
     store.save_user(update.effective_user)
+    if not store.has_agreed(update.effective_user.id):
+        # Гейт согласия: сначала оба файла документов и кнопка «Прочитал, согласен!»
+        await _send_docs(update.effective_message)
+        return
     await show_catalog(update.effective_message, prefix=config.START_TEXT)
     await update.effective_message.reply_text("Меню внизу 👇", reply_markup=main_reply_kb())
 
 async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    store.save_user(update.effective_user)
+    if not store.has_agreed(update.effective_user.id):
+        await _send_docs(update.effective_message)
+        return
     await update.effective_message.reply_text("Команды: /start — каталог, /profile — профиль.", reply_markup=main_reply_kb())
 
 async def profile(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
     store.save_user(u)
+    if not store.has_agreed(u.id):
+        await _send_docs(update.effective_message)
+        return
     total, rows = store.user_orders(u.id)
     txt = (f"👤 <b>Профиль</b>\n\nID: <code>{u.id}</code>\nUsername: @{u.username or '—'}\nЗаказов: <b>{total}</b>")
     if rows:
@@ -202,9 +267,9 @@ async def profile(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             for r in rows)
     if getattr(update, "callback_query", None):
         await update.callback_query.answer()
-        await update.callback_query.message.reply_text(txt, parse_mode=ParseMode.HTML)
+        await update.callback_query.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=_docs_kb())
     else:
-        await update.effective_message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=main_reply_kb())
+        await update.effective_message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=_docs_kb())
 
 # ---------- АДМИНКА В TELEGRAM ----------
 def is_admin(uid):
@@ -353,6 +418,9 @@ async def _submit_proof(ctx, u, pend):
 
 async def proof_media_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Покупатель обязан прислать именно ДОКУМЕНТ. Бот проверяет его и пишет вердикт."""
+    if not store.has_agreed(update.effective_user.id):
+        await _send_docs(update.effective_message)
+        return
     if ctx.user_data.get("support_wait"):
         await _support_media(update, ctx); return
     pend = _pending_proof(ctx)
@@ -413,7 +481,7 @@ async def proof_media_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"Админ сверит документ и поступление денег. Файл товара придёт после подтверждения оплаты. Статус — в профиле.",
         parse_mode=ParseMode.HTML, reply_markup=main_reply_kb())
 
-_MENU_KWS = ("Каталог", "Профиль", "Наш канал", "Отзывы", "Тех-поддержка")
+_MENU_KWS = ("Каталог", "Профиль", "Наш канал", "Отзывы", "Тех-поддержка", "Документы")
 
 async def proof_text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     _u = update.effective_user
@@ -496,7 +564,7 @@ async def proof_text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not pend:
         await reply_buttons(update, ctx); return
     text = (update.effective_message.text or "").strip()
-    if any(k in text for k in ("Каталог", "Профиль", "Наш канал", "Отзывы", "Тех-поддержка")):
+    if any(k in text for k in ("Каталог", "Профиль", "Наш канал", "Отзывы", "Тех-поддержка", "Документы")):
         ctx.user_data.pop("pending_proof", None)
         await reply_buttons(update, ctx); return
     await update.effective_message.reply_text(
@@ -509,6 +577,9 @@ async def proof_text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def reply_buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     text = update.effective_message.text or ""
     store.save_user(update.effective_user)
+    if "Документы" not in text and not store.has_agreed(update.effective_user.id):
+        await _send_docs(update.effective_message)
+        return
     if "Каталог" in text:
         await show_catalog(update.effective_message)
     elif "Профиль" in text:
@@ -525,6 +596,10 @@ async def reply_buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await update.effective_message.reply_text("⭐ Отзывы наших покупателей:", reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("⭐ Смотреть отзывы ↗", url=url)]]))
         else: await update.effective_message.reply_text("⭐ Отзывы скоро появятся.")
+    elif "Документы" in text:
+        await update.effective_message.reply_text(
+            "📄 <b>Документы Z CHAT</b>\n\n🔒 Политика конфиденциальности — какие данные собираем и как храним.\n📄 Пользовательское соглашение — условия покупки, оплаты и возврата.\n\nНажми на нужный документ 👇",
+            parse_mode=ParseMode.HTML, reply_markup=_docs_kb())
     elif "Тех-поддержка" in text or "Тех- поддержка" in text:
         ctx.user_data["support_wait"] = True
         _url = store.get_setting("support_url")
@@ -540,10 +615,34 @@ async def reply_buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ---------- инлайн-колбэки магазина и админки ----------
 async def callbacks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
     u = update.effective_user
     data = q.data or ""
     store.save_user(u)
+    # Гейт согласия: кнопки магазина/админки не работают, пока не нажато «Прочитал, согласен!»
+    if data not in ("agree", "needdocs") and not store.has_agreed(u.id):
+        await q.answer("📄 Сначала прочитай документы и нажми «Прочитал, согласен!»", show_alert=True)
+        try:
+            await _send_docs(q.message)
+        except Exception:
+            pass
+        return
+    await q.answer()
+    # согласие с документами (гейт на /start)
+    if data == "agree":
+        store.set_agreed(u.id)
+        ctx.user_data.pop("pending_proof", None)
+        ctx.user_data.pop("support_wait", None)
+        ctx.user_data.pop("promo_wait", None)
+        await show_catalog(q, prefix=config.START_TEXT)
+        try:
+            await q.message.reply_text("✅ Документы приняты! Меню внизу 👇", reply_markup=main_reply_kb())
+        except Exception:
+            pass
+        return
+    if data == "needdocs":
+        await _send_docs(q.message)
+        return
+
     # любая кнопка магазина (кроме самого чека) отменяет ожидание чека
     if data != "proof_done" and not data.startswith("paid|") and not data.startswith("paypl|") and not data.startswith("plcheck|") and not data.startswith("adm_") and not data.startswith("aprod_") and not data.startswith("aorder_") and not data.startswith("aplatform|") and not data.startswith("aset_") and not data.startswith("abanner_"):
         ctx.user_data.pop("pending_proof", None)

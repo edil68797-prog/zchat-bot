@@ -76,6 +76,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, "OK Z CHAT bot is alive", "text/plain")
         if path == "/admin":
             return self._admin_page()
+        if path in ("/privacy", "/terms"):
+            return self._doc_page(path)
         if path.startswith("/images/"):
             return self._static_image(path)
         if path.startswith("/api/"):
@@ -121,6 +123,16 @@ class Handler(BaseHTTPRequestHandler):
             store.delete_product(code)
             return self._send(200, {"ok": True})
         return self._send(404, {"error": "not found"})
+
+    def _doc_page(self, path):
+        # Публичные документы: Политика конфиденциальности (/privacy) и Соглашение (/terms)
+        name = "privacy.html" if path == "/privacy" else "terms.html"
+        try:
+            with open(os.path.join(BASE, name), encoding="utf-8") as f:
+                html = f.read()
+        except FileNotFoundError:
+            return self._send(404, {"error": "document not found"})
+        return self._send(200, html, "text/html; charset=utf-8")
 
     def _admin_page(self):
         try:

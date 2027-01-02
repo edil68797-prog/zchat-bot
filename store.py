@@ -53,6 +53,10 @@ def init_db():
         description TEXT, prices_json TEXT, active INTEGER DEFAULT 1, sort_order INTEGER DEFAULT 0,
         file_id TEXT, file_type TEXT, file_name TEXT)""")
     c.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
+    # миграция: согласие пользователя с документами (users.agreed_at)
+    _ucols = [r[1] for r in c.execute("PRAGMA table_info(users)").fetchall()]
+    if "agreed_at" not in _ucols:
+        c.execute("ALTER TABLE users ADD COLUMN agreed_at TEXT")
     # миграция: статус в старых заказах
     cols = [r[1] for r in c.execute("PRAGMA table_info(orders)").fetchall()]
     if "status" not in cols:
@@ -111,8 +115,25 @@ def init_db():
 # ---------- пользователи / заказы ----------
 def save_user(u):
     c = _conn()
-    c.execute("INSERT OR IGNORE INTO users VALUES(?,?,?)",
+    c.execute("INSERT OR IGNORE INTO users(user_id,username,first_seen) VALUES(?,?,?)",
               (u.id, u.username or "", datetime.now().isoformat(timespec="seconds")))
+    c.commit(); c.close()
+
+def has_agreed(uid):
+    """Нажал ли пользователь «Прочитал, согласен!» по документам при входе."""
+    c = _conn()
+    r = c.execute("SELECT agreed_at FROM users WHERE user_id=?", (uid,)).fetchone()
+    c.close()
+    return bool(r and r[0])
+
+def set_agreed(uid):
+    c = _conn()
+    cur = c.execute("UPDATE users SET agreed_at=? WHERE user_id=?",
+                    (datetime.now().isoformat(timespec="seconds"), uid))
+    if cur.rowcount == 0:
+        c.execute("INSERT INTO users(user_id,username,first_seen,agreed_at) VALUES(?,?,?,?)",
+                  (uid, "", datetime.now().isoformat(timespec="seconds"),
+                   datetime.now().isoformat(timespec="seconds")))
     c.commit(); c.close()
 
 def save_order(u, product, period, price, code=None, proof_files=None, proof_analysis=None, promo=None,
