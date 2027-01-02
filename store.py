@@ -104,6 +104,10 @@ def init_db():
     for k, v in defaults.items():
         if c.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone() is None:
             c.execute("INSERT INTO settings VALUES(?,?)", (k, v or ""))
+    # миграция: убрать старую техническую заглушку из текста оплаты в живой базе
+    _pt = c.execute("SELECT value FROM settings WHERE key='payment_text'").fetchone()
+    if _pt and ("config.py" in (_pt[0] or "") or "ЗАМЕНИ В" in (_pt[0] or "")):
+        c.execute("UPDATE settings SET value=? WHERE key='payment_text'", (config.PAYMENT_TEXT,))
     # пароль админки: env ADMIN_PASSWORD -> иначе стартовый admin123 (СМЕНИТЬ в панели!)
     if c.execute("SELECT value FROM settings WHERE key='admin_password_hash'").fetchone() is None:
         pwd = os.getenv("ADMIN_PASSWORD", "").strip() or "admin123"

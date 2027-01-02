@@ -533,6 +533,11 @@ async def proof_text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton(f"💳 Оплатить {_price} ₽ автоматически", callback_data=f"paypl|{_pw['code']}|{_pw['period']}")],
                 [InlineKeyboardButton("🧾 ИЛИ по реквизитам и прислать чек", callback_data=f"paid|{_pw['code']}|{_pw['period']}")],
             ])
+        else:
+            _kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton(f"💳 Оплатить {_price} ₽", callback_data=f"paysoon|{_pw['code']}|{_pw['period']}")],
+                [InlineKeyboardButton("🧾 ИЛИ по реквизитам и прислать чек", callback_data=f"paid|{_pw['code']}|{_pw['period']}")],
+            ])
         await update.effective_message.reply_text(
             f"🏷 <b>Промокод применён: −{_pct}%!</b>\n"
             f"{html.escape(_prod['name'])} ({html.escape(_pw['period'])}): {html.escape(str(_base))} → <b>{_price} ₽</b>\n\n"
@@ -644,7 +649,7 @@ async def callbacks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     # любая кнопка магазина (кроме самого чека) отменяет ожидание чека
-    if data != "proof_done" and not data.startswith("paid|") and not data.startswith("paypl|") and not data.startswith("plcheck|") and not data.startswith("adm_") and not data.startswith("aprod_") and not data.startswith("aorder_") and not data.startswith("aplatform|") and not data.startswith("aset_") and not data.startswith("abanner_"):
+    if data != "proof_done" and not data.startswith("paid|") and not data.startswith("paypl|") and not data.startswith("paysoon|") and not data.startswith("plcheck|") and not data.startswith("adm_") and not data.startswith("aprod_") and not data.startswith("aorder_") and not data.startswith("aplatform|") and not data.startswith("aset_") and not data.startswith("abanner_"):
         ctx.user_data.pop("pending_proof", None)
 
     # поддержка: sup_reply/sup_close — только админ; sup_write — покупатель дописывает
@@ -749,14 +754,42 @@ async def callbacks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         price = p["prices"][period]
         _rows = []
         if platega.is_enabled():
-            _rows.append([InlineKeyboardButton("💳 Оплатить автоматически (СБП/карта)", callback_data=f"paypl|{code}|{period}")])
+            _rows.append([InlineKeyboardButton(f"💳 Оплатить {price} ₽ (СБП/карта)", callback_data=f"paypl|{code}|{period}")])
+        else:
+            # Заглушка для модерации: кнопка «Оплатить» всегда кликабельна, реальная оплата подключается позже
+            _rows.append([InlineKeyboardButton(f"💳 Оплатить {price} ₽", callback_data=f"paysoon|{code}|{period}")])
         _rows.append([InlineKeyboardButton("✅ Я оплатил — отправить чек", callback_data=f"paid|{code}|{period}")])
         _rows.append([InlineKeyboardButton("🏷 Ввести промокод", callback_data=f"promo|{code}|{period}")])
         _rows.append([InlineKeyboardButton("↩ Назад", callback_data=f"prod_{code}")])
         kb = InlineKeyboardMarkup(_rows)
         payment = store.get_setting("payment_text") or config.PAYMENT_TEXT
+        if "config.py" in payment or "ЗАМЕНИ В" in payment:
+            payment = config.PAYMENT_TEXT
         await show_payment(q,
-                         f"🛒 <b>{p['name']}</b> — {period}: <b>{price} ₽</b>\n\n{payment}", kb)
+                         f"🛒 <b>{html.escape(p['name'])}</b> — {html.escape(period)}\n"
+                         f"💰 Цена: <b>{price} ₽</b>\n\n"
+                         f"{payment}\n\n"
+                         f"<b>Как купить:</b>\n"
+                         f"1) Нажми «💳 Оплатить» ниже.\n"
+                         f"2) Оплати ровно <b>{price} ₽</b> указанным способом.\n"
+                         f"3) После подтверждения оплаты файл товара придёт сюда же, в этот чат.", kb)
+    elif data.startswith("paysoon|"):
+        # Заглушка на время подключения Platega: кнопка кликабельна, реальной транзакции нет.
+        try: _, code, period = data.split("|", 2)
+        except ValueError: return
+        p = store.get_product(code)
+        if not p or period not in p["prices"]: return
+        _price = p["prices"][period]
+        try:
+            await q.message.reply_text(
+                f"⏳ <b>Оплата временно недоступна</b>\n\n"
+                f"🛒 {html.escape(p['name'])} ({html.escape(period)}) — <b>{_price} ₽</b>\n"
+                f"Подключение автоматической оплаты СБП/картой ещё в процессе: кнопка «Оплатить» скоро поведёт на страницу оплаты.\n\n"
+                f"Пока можно оплатить по реквизитам из сообщения выше и нажать «✅ Я оплатил — отправить чек», "
+                f"либо дождаться подключения и нажать «Оплатить» ещё раз.",
+                parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
     elif data.startswith("paypl|"):
         # Platega: персональная многоразовая ссылка покупателя под товар/срок/сумму.
         try: _, code, period = data.split("|", 2)
@@ -854,7 +887,7 @@ async def callbacks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             _pend["price"] = _keep.get("price", price)
         ctx.user_data["pending_proof"] = _pend
         await show_photo(q, "catalog.jpg",
-            f"🧾 <b>Проверка оплаты по документу</b>\n\n{p['name']} ({period}) — <b>{price} ₽</b>\n\n"
+            f"🧾 <b>Проверка оплаты по документу</b>\n\n{p['name']} ({period}) — <b>{_pend['price']} ₽</b>\n\n"
             f"Оплати по реквизитам выше, затем отправь сюда следующим сообщением "
             f"<b>именно документ файлом</b> (кнопка 📎 → «Файл»): чек/квитанцию из банка в PDF "
             f"или картинку-чека как файл (JPG/PNG).\n\n"

@@ -134,8 +134,13 @@ def _money_str(amount):
 
 
 def make_payload(uid, code, period, price, promo=""):
-    # Формат: zchat:{uid}:{code}:{price}:{periodURL}:{promo или -}
-    return "zchat:{}:{}:{}:{}:{}".format(int(uid), code, int(price), quote(str(period), safe=""), promo or "-")
+    # Формат: zchat:{uid}:{code}:{price}:{periodURL}:{promo или -}:{emailURL}
+    # email — производный идентификатор покупателя вида {telegram_id}@gmail.com:
+    # Platega/банк требуют передавать почту при создании платежа (для чека).
+    email = "{}@gmail.com".format(int(uid))
+    return "zchat:{}:{}:{}:{}:{}:{}".format(int(uid), code, int(price),
+                                            quote(str(period), safe=""), promo or "-",
+                                            quote(email, safe=""))
 
 
 def parse_payload(payload):
@@ -146,8 +151,9 @@ def parse_payload(payload):
         return None
     try:
         promo = parts[5] if len(parts) > 5 and parts[5] != "-" else ""
+        email = unquote(parts[6]) if len(parts) > 6 else ""
         return {"user_id": int(parts[1]), "code": parts[2], "price": int(parts[3]),
-                "period": unquote(parts[4]), "promo": promo}
+                "period": unquote(parts[4]), "promo": promo, "email": email}
     except Exception:
         return None
 
