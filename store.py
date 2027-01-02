@@ -5,6 +5,10 @@ from datetime import datetime, timedelta
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE, "orders.db")
+# Если рядом с кодом лежит catalog_backup.json и база пустая (новый деплой),
+# каталог автоматически восстановится из него при старте.
+CATALOG_BACKUP_PATH = os.path.join(BASE, "catalog_backup.json")
+_CATALOG_EXCLUDE_SETTINGS = {"admin_salt", "admin_password_hash", "platega_merchant_id", "platega_secret"}
 
 STATUS_LABELS = {"new": "🆕 Новый", "paid": "💰 Оплачен", "done": "✅ Выдан", "cancelled": "❌ Отменён"}
 PLATFORMS = {"android": "🤖 Android", "ios": "🍎 iOS", "gmail": "✉️ Gmail", "cert": "🍎 Сертификат iOS"}
@@ -79,8 +83,17 @@ def init_db():
             c.execute(f"ALTER TABLE products ADD COLUMN {col} TEXT")
     if "category_id" not in pcols:
         c.execute("ALTER TABLE products ADD COLUMN category_id INTEGER")
-    # товары из config.py — только если таблица пустая (дальше правишь в админке)
-    if c.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 0:
+    # товары: если база пустая и рядом лежит catalog_backup.json — восстановить каталог из него,
+    # иначе товары из config.py (дальше правишь в админке)
+    _backup_loaded = False
+    if c.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 0 and os.path.exists(CATALOG_BACKUP_PATH):
+        try:
+            with open(CATALOG_BACKUP_PATH, "r", encoding="utf-8") as _bf:
+                _bdata = json.load(_bf)
+            _backup_loaded = bool(_import_catalog_conn(c, _bdata).get("products"))
+        except Exception:
+            _backup_loaded = False
+    if not _backup_loaded and c.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 0:
         for i, (code, p) in enumerate(config.PRODUCTS.items()):
             c.execute("INSERT INTO products(code,name,platform,description,prices_json,active,sort_order) VALUES(?,?,?,?,?,?,?)",
                       (code, p["name"], p["platform"], p.get("desc", ""),
@@ -417,6 +430,187 @@ def checkpoint_db():
     try: c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     except Exception: pass
     c.commit(); c.close()
+
+# ---------- бэкап / восстановление (чтобы товары не слетали после обновления) ----------
+def export_catalog():
+    """Каталог одним JSON: категории, товары с ценами и файлами, настройки магазина.
+    Пароль админки и ключи Platega в экспорт НЕ попадают."""
+    c = _conn()
+    cats = [dict(r) for r in c.execute("SELECT * FROM categories ORDER BY sort_order, id")]
+    cat_names = {x["id"]: x["name"] for x in cats}
+    for x in cats: x["active"] = bool(x.get("active", 1))
+    products = []
+    for r in c.execute("SELECT * FROM products ORDER BY sort_order, name"):
+        p = _product_row(r)
+        products.append({
+            "code": p.get("code"), "name": p.get("name"), "platform": p.get("platform"),
+            "description": p.get("description") or "", "prices": p.get("prices") or {},
+            "active": bool(p.get("active")), "sort_order": p.get("sort_order") or 0,
+            "file_id": p.get("file_id"), "file_type": p.get("file_type"),
+            "file_name": p.get("file_name") or "", "install_text": p.get("install_text") or "",
+            "files": p.get("files") or [], "category_id": p.get("category_id"),
+            "category_name": cat_names.get(p.get("category_id"), ""),
+        })
+    settings = {r[0]: r[1] for r in c.execute("SELECT key, value FROM settings")}
+    settings = {k: v for k, v in settings.items()
+                if k not in _CATALOG_EXCLUDE_SETTINGS and not k.startswith("admin_")}
+    c.close()
+    return {"app": "Z CHAT", "version": 1, "exported_at": datetime.now().isoformat(timespec="seconds"),
+            "categories": cats, "products": products, "settings": settings}
+
+def _import_catalog_conn(c, data):
+    if not isinstance(data, dict):
+        raise ValueError("Неверный формат файла каталога")
+    res = {"categories": 0, "products": 0, "settings": 0}
+    id_map = {}
+    for i, cat in enumerate(data.get("categories") or []):
+        if not isinstance(cat, dict): continue
+        name = str(cat.get("name") or "").strip()[:80]
+        if not name: continue
+        kind = cat.get("kind") if cat.get("kind") in ("games", "direct") else "direct"
+        active = 0 if cat.get("active") in (0, False, "0") else 1
+        try: sort_order = int(cat.get("sort_order", i))
+        except Exception: sort_order = i
+        row = c.execute("SELECT id FROM categories WHERE name=? AND kind=?", (name, kind)).fetchone()
+        if row:
+            new_id = row[0]
+            c.execute("UPDATE categories SET active=?, sort_order=? WHERE id=?", (active, sort_order, new_id))
+        else:
+            try: old_id = int(cat.get("id"))
+            except Exception: old_id = None
+            if old_id and not c.execute("SELECT id FROM categories WHERE id=?", (old_id,)).fetchone():
+                c.execute("INSERT INTO categories(id,name,kind,active,sort_order) VALUES(?,?,?,?,?)",
+                          (old_id, name, kind, active, sort_order)); new_id = old_id
+            else:
+                cur = c.execute("INSERT INTO categories(name,kind,active,sort_order) VALUES(?,?,?,?)",
+                                (name, kind, active, sort_order)); new_id = cur.lastrowid
+        try: id_map[int(cat["id"])] = new_id
+        except Exception: pass
+        res["categories"] += 1
+    for i, p in enumerate(data.get("products") or []):
+        if not isinstance(p, dict): continue
+        code = str(p.get("code") or "").strip()[:60]
+        platform = str(p.get("platform") or "").strip()
+        if not code or (platform not in PLATFORMS and not platform.startswith("cat_")): continue
+        prices = {}
+        if isinstance(p.get("prices"), dict):
+            for k, v in p["prices"].items():
+                try:
+                    if str(k).strip() and int(v) > 0: prices[str(k).strip()[:30]] = int(v)
+                except Exception: pass
+        if not prices: continue
+        cid = None
+        if p.get("category_id") is not None:
+            try: cid = id_map.get(int(p["category_id"]))
+            except Exception: cid = None
+        if cid is None and p.get("category_id") is not None:
+            try:
+                _cid = int(p["category_id"])
+                if c.execute("SELECT id FROM categories WHERE id=?", (_cid,)).fetchone(): cid = _cid
+            except Exception: pass
+        if cid is None and p.get("category_name"):
+            _r = c.execute("SELECT id FROM categories WHERE name=? ORDER BY id LIMIT 1",
+                           (str(p["category_name"])[:80],)).fetchone()
+            if _r: cid = _r[0]
+        files = []
+        if isinstance(p.get("files"), list):
+            for f in p["files"]:
+                if isinstance(f, dict) and f.get("file_id"):
+                    files.append({"file_id": str(f["file_id"]), "type": str(f.get("type") or "document"),
+                                  "name": str(f.get("name") or "файл")})
+        if not files and p.get("file_id"):
+            files = [{"file_id": str(p["file_id"]), "type": str(p.get("file_type") or "document"),
+                      "name": str(p.get("file_name") or "файл")}]
+        first = files[0] if files else {}
+        try: sort_order = int(p.get("sort_order", i))
+        except Exception: sort_order = i
+        active = 0 if p.get("active") in (0, False, "0") else 1
+        c.execute("""INSERT INTO products(code,name,platform,description,prices_json,active,sort_order,
+            file_id,file_type,file_name,install_text,files_json,category_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(code) DO UPDATE SET name=excluded.name, platform=excluded.platform,
+            description=excluded.description, prices_json=excluded.prices_json, active=excluded.active,
+            sort_order=excluded.sort_order, file_id=excluded.file_id, file_type=excluded.file_type,
+            file_name=excluded.file_name, install_text=excluded.install_text,
+            files_json=excluded.files_json, category_id=excluded.category_id""",
+                  (code, str(p.get("name") or code)[:120], platform, str(p.get("description") or ""),
+                   json.dumps(prices, ensure_ascii=False), active, sort_order,
+                   first.get("file_id"), first.get("type"), first.get("name", ""),
+                   str(p.get("install_text") or ""), json.dumps(files, ensure_ascii=False), cid))
+        res["products"] += 1
+    settings = data.get("settings") or {}
+    if isinstance(settings, dict):
+        for k, v in settings.items():
+            k = str(k)
+            if k in _CATALOG_EXCLUDE_SETTINGS or k.startswith("admin_"): continue
+            c.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                      (k, "" if v is None else str(v)))
+            res["settings"] += 1
+    return res
+
+def import_catalog(data):
+    """Восстановить каталог из JSON (export_catalog). Существующие товары с тем же кодом обновляются."""
+    c = _conn()
+    try:
+        res = _import_catalog_conn(c, data)
+        c.commit()
+    finally:
+        c.close()
+    return res
+
+def export_db_bytes():
+    checkpoint_db()
+    with open(DB_PATH, "rb") as f:
+        return f.read()
+
+def restore_db_bytes(data):
+    """Полностью заменить базу файлом бэкапа (.db). При ошибке старая база возвращается обратно."""
+    blob = bytes(data or b"")
+    if not blob.startswith(b"SQLite format 3\x00"):
+        raise ValueError("это не файл базы данных SQLite (.db)")
+    checkpoint_db()
+    old_data = None
+    try:
+        with open(DB_PATH, "rb") as f: old_data = f.read()
+    except Exception:
+        pass
+    tmp_path = DB_PATH + ".restore.tmp"
+    with open(tmp_path, "wb") as f: f.write(blob)
+    try:
+        tc = sqlite3.connect(tmp_path)
+        try:
+            tables = {r[0] for r in tc.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "products" not in tables or "settings" not in tables:
+                raise ValueError("в файле нет таблиц товаров/настроек — это не бэкап Z CHAT")
+            tc.execute("SELECT COUNT(*) FROM products").fetchone()
+        finally:
+            tc.close()
+    except Exception:
+        try: os.remove(tmp_path)
+        except Exception: pass
+        raise
+    try:
+        for suf in ("", "-wal", "-shm"):
+            try: os.remove(DB_PATH + suf)
+            except FileNotFoundError: pass
+        os.replace(tmp_path, DB_PATH)
+        init_db()
+    except Exception:
+        try: os.remove(tmp_path)
+        except Exception: pass
+        if old_data is not None:
+            for suf in ("", "-wal", "-shm"):
+                try: os.remove(DB_PATH + suf)
+                except FileNotFoundError: pass
+            with open(DB_PATH, "wb") as f: f.write(old_data)
+            init_db()
+        raise
+    c = _conn()
+    counts = {"products": c.execute("SELECT COUNT(*) FROM products").fetchone()[0],
+              "orders": c.execute("SELECT COUNT(*) FROM orders").fetchone()[0],
+              "users": c.execute("SELECT COUNT(*) FROM users").fetchone()[0]}
+    c.close()
+    return counts
 
 def stats_ext():
     rows = list_orders(limit=2000)

@@ -6,7 +6,7 @@
 Пароль тот же, что и у веб-админки (store.set_password / ADMIN_PASSWORD / стартовый admin123).
 Выход: кнопка «🔒 Выйти», /adminlogout или /cancel. Отмена ввода: /cancel.
 """
-import asyncio, html, json, os, re, time
+import asyncio, html, io, json, os, re, time
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
@@ -20,7 +20,7 @@ store.init_db()
 # состояния диалога
 (PW, MENU, PROD_LIST, PROD_FIELD, ADD_CODE, ADD_NAME, ADD_PLATFORM, ADD_DESC,
  ADD_PRICES, EDIT_FIELD, EDIT_PRICES, ORDERS, ORDER_VIEW, SETTINGS,
- SETTING_INPUT, CHANGE_PASS, FILE_INPUT, BANNER_INPUT, QR_INPUT) = range(19)
+ SETTING_INPUT, CHANGE_PASS, FILE_INPUT, BANNER_INPUT, QR_INPUT, RESTORE_INPUT) = range(20)
 
 SESSION_TTL = 3600          # час после ввода пароля
 LOCK_TTL = 300              # блокировка после 3 неверных попыток
@@ -259,7 +259,7 @@ def category_text(cat):
             f"Статус: {'✅ активна (видна в боте)' if cat.get('active') else '🚫 скрыта'}\n"
             f"Товаров внутри: <b>{store.category_product_count(cat['id'])}</b>\n\n"
             + ("Покупатель: категория → Android/iOS → товар." if cat.get("kind") == "games"
-               else "Покупатель: категория → список товаров сразу."))
+               else "Покупатель: категория → спиѿисок товаров сразу."))
 
 def category_kb(cat):
     cid = cat["id"]
@@ -364,6 +364,9 @@ def settings_kb():
     rows.append([InlineKeyboardButton("📷 QR-код СБП на экране оплаты", callback_data="aset_qr")])
     rows.append([InlineKeyboardButton(f"💳 Platega автооплата: {'✅ вкл' if platega.is_enabled() else '🚫 выкл'}", callback_data="aset_platega")])
     rows.append([InlineKeyboardButton("💾 Скачать базу данных (бэкап)", callback_data="adm_backup")])
+    rows.append([InlineKeyboardButton("♻️ Восстановить базу из файла .db", callback_data="adm_restore_db")])
+    rows.append([InlineKeyboardButton("📦 Скачать каталог товаров (JSON)", callback_data="adm_catalog")])
+    rows.append([InlineKeyboardButton("📥 Восстановить каталог из JSON", callback_data="adm_catalog_import")])
     rows.append([InlineKeyboardButton("🔐 Сменить пароль админки", callback_data="adm_changepass")])
     rows.append([InlineKeyboardButton("↩ В админку", callback_data="adm_menu")])
     return InlineKeyboardMarkup(rows)
@@ -789,6 +792,35 @@ async def route(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception:
             await q.answer("⚠️ Не смог отправить файл базы", show_alert=True)
         return _set(ctx, SETTINGS)
+    if data == "adm_catalog":
+        await q.answer("📦 Готовлю каталог…")
+        try:
+            _blob = json.dumps(store.export_catalog(), ensure_ascii=False, indent=2).encode("utf-8")
+            await ctx.bot.send_document(uid, document=io.BytesIO(_blob), filename="catalog_backup.json",
+                caption="📦 Каталог Z CHAT: товары, цены, файлы товаров, категории и настройки магазина. "
+                        "Пароль админки и ключи Platega сюда НЕ входят. Сохрани этот файл: после обновления бота "
+                        "его можно прислать кнопкой «📥 Восстановить каталог из JSON» — и товары появятся сами.")
+            await q.answer("📦 Каталог отправлен выше 👆", show_alert=True)
+        except Exception:
+            await q.answer("⚠️ Не смог отправить каталог", show_alert=True)
+        return _set(ctx, SETTINGS)
+    if data == "adm_catalog_import":
+        ctx.user_data["pending"] = {"action": "catalog_import"}
+        await _edit(q, "📥 <b>Восстановить каталог из JSON</b>\n\n"
+                       "Пришли следующим сообщением файл <code>catalog_backup.json</code>, который ты скачивал "
+                       "кнопкой «📦 Скачать каталог товаров».\n\n"
+                       "Товары с теми же кодами обновятся, остальные добавятся. Заказы и пароль этим не трогаются.\n"
+                       "<i>/cancel — отмена</i>")
+        return _set(ctx, RESTORE_INPUT)
+    if data == "adm_restore_db":
+        ctx.user_data["pending"] = {"action": "restore_db"}
+        await _edit(q, "♻️ <b>Восстановить базу из файла</b>\n\n"
+                       "Пришли следующим сообщением файл <code>zchat_orders_backup.db</code>, который ты скачивал "
+                       "кнопкой «💾 Скачать базу данных».\n\n"
+                       "⚠️ Текущие данные заменятся данными из файла (товары, заказы, настройки и пароль — всё вернётся). "
+                       "Если файл битый — база останется как сейчас.\n"
+                       "<i>/cancel — отмена</i>")
+        return _set(ctx, RESTORE_INPUT)
     # ----- категории каталога -----
     if data == "adm_cats":
         await _edit(q, cats_text(), cats_kb()); return _set(ctx, MENU)
@@ -1104,6 +1136,45 @@ async def banner_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await _say(update, f"✅ <b>Баннер «{label}» поставлен!</b>\nОн уже сверху в боте у покупателей.\n\n" + banners_text(), banners_kb(), photo=f"{key}.jpg")
     return _set(ctx, SETTINGS)
 
+# ---------- приём файла восстановления (база .db / каталог JSON) ----------
+async def restore_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not has_session(uid):
+        await _say(update, "🔒 Сессия истекла. Напиши /admin и введи пароль.")
+        return ConversationHandler.END
+    pend = ctx.user_data.get("pending") or {}
+    action = pend.get("action") or "restore_db"
+    msg = update.effective_message
+    if not getattr(msg, "document", None):
+        await _say(update, "⚠️ Нужен именно ФАЙЛ: отправь .db или catalog_backup.json документом (📎 → «Файл»), или /cancel.")
+        return _set(ctx, RESTORE_INPUT)
+    try:
+        tg_file = await ctx.bot.get_file(msg.document.file_id)
+        data = bytes(await tg_file.download_as_bytearray())
+    except Exception:
+        await _say(update, "⚠️ Не смог скачать файл из Telegram. Попробуй прислать ещё раз (или /cancel).")
+        return _set(ctx, RESTORE_INPUT)
+    try:
+        if action == "catalog_import":
+            parsed = json.loads(data.decode("utf-8-sig"))
+            res = store.import_catalog(parsed)
+            ctx.user_data["pending"] = {}
+            await _say(update, f"✅ <b>Каталог восстановлен!</b>\n\n"
+                               f"Категорий: {res['categories']}\nТоваров: {res['products']}\nНастроек магазина: {res['settings']}\n\n"
+                               "Товары, цены и файлы уже на месте — можно ничего не добавлять заново 🎉",
+                       settings_kb(), photo="catalog.jpg")
+        else:
+            res = store.restore_db_bytes(data)
+            ctx.user_data["pending"] = {}
+            await _say(update, f"✅ <b>База восстановлена!</b>\n\n"
+                               f"Товаров: {res['products']}\nЗаказов: {res['orders']}\nПользователей: {res['users']}\n\n"
+                               "Всё как было до обновления. Пароль админки — тот, что был в файле бэкапа.",
+                       settings_kb(), photo="catalog.jpg")
+    except Exception as e:
+        await _say(update, f"⚠️ Не смог восстановить: {e}\nБаза не изменена. Проверь файл и пришли ещё раз (или /cancel).")
+        return _set(ctx, RESTORE_INPUT)
+    return _set(ctx, SETTINGS)
+
 # ---------- приём файла товара ----------
 async def file_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
@@ -1394,6 +1465,7 @@ def conversation():
             FILE_INPUT: [MessageHandler(filters.Document.ALL | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.AUDIO, file_input), tx],
             BANNER_INPUT: [MessageHandler(filters.PHOTO | filters.Document.ALL, banner_input), tx],
             QR_INPUT: [MessageHandler(filters.Document.ALL | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.AUDIO, file_input), tx],
+            RESTORE_INPUT: [MessageHandler(filters.Document.ALL, restore_input), tx],
         },
         fallbacks=[CommandHandler("cancel", cancel), CommandHandler("adminlogout", logout_cmd)],
         allow_reentry=True,
